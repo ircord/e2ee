@@ -13,3 +13,11 @@
   central log, and the version 2 wire specification with the objects that
   carry keys and group changes between IRCord servers over IRC; device state
   from the first version opens as it is.
+
+### Fixed
+
+- The wire specification now pins how attached files are encrypted
+  (AES-256-GCM, nonce first, as the web client does) and that group ids are
+  written as 32 lowercase hex digits everywhere, so the web and desktop
+  clients can open each other's files and use the same group logs. The core
+  gains `seal_file` and `open_file`, and test vectors for both.

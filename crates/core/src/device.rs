@@ -42,6 +42,22 @@ const MLS_OVERHEAD: usize = 256;
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct GroupIdBytes(pub Vec<u8>);
 
+impl GroupIdBytes {
+    /// The id as text: 32 lowercase hex digits, the only form used in JSON,
+    /// API paths and queries (`docs/wire.md` section 7.6).
+    pub fn to_hex(&self) -> String {
+        crate::codec::hex(&self.0)
+    }
+
+    /// Parses the text form, rejecting any other (uppercase, base64url, a
+    /// length other than 16 bytes).
+    pub fn from_hex(s: &str) -> Result<Self> {
+        Ok(Self(
+            crate::codec::unhex::<GROUP_ID_LEN>("group id", s)?.to_vec(),
+        ))
+    }
+}
+
 impl core::fmt::Debug for GroupIdBytes {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "GroupId({})", crate::codec::hex(&self.0))

@@ -72,21 +72,6 @@ impl Storage for JsStorage {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn unhex(what: &str, s: &str) -> Result<Vec<u8>, JsValue> {
-    let bad = || js_error("malformed", &format!("{what} is not lowercase hex"));
-    if !s.len().is_multiple_of(2) || s.bytes().any(|c| !matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
-        return Err(bad());
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| bad()))
-        .collect()
-}
-
 fn js_error(code: &str, message: &str) -> JsValue {
     let err = js_sys::Error::new(message);
     let _ = Reflect::set(&err, &"code".into(), &code.into());
@@ -172,7 +157,7 @@ fn byte_list(list: &Array) -> Result<Vec<Vec<u8>>, JsValue> {
 
 fn commit(c: &Commit) -> JsValue {
     Obj::new()
-        .set("groupId", hex(&c.group_id.0))
+        .set("groupId", c.group_id.to_hex())
         .set("epoch", c.epoch as f64)
         .set("commit", bytes(&c.commit))
         .set("welcome", opt_bytes(c.welcome.as_deref()))
@@ -210,7 +195,7 @@ fn settings(s: &GroupSettings) -> JsValue {
 
 fn applied(c: &CommitApplied) -> JsValue {
     Obj::new()
-        .set("groupId", hex(&c.group_id.0))
+        .set("groupId", c.group_id.to_hex())
         .set("epoch", c.epoch as f64)
         .set("committer", device_ref(&c.committer))
         .set("added", device_refs(&c.added))
@@ -228,7 +213,7 @@ fn applied(c: &CommitApplied) -> JsValue {
 }
 
 fn group_id(s: &str) -> Result<GroupIdBytes, JsValue> {
-    Ok(GroupIdBytes(unhex("group id", s)?))
+    GroupIdBytes::from_hex(s).map_err(to_js)
 }
 
 fn strings(list: &Array) -> Result<Vec<String>, JsValue> {
@@ -395,7 +380,10 @@ impl E2eeDevice {
             .inner
             .accept_identity_change(account, key)
             .map_err(to_js)?;
-        Ok(forgotten.iter().map(|g| JsValue::from(hex(&g.0))).collect())
+        Ok(forgotten
+            .iter()
+            .map(|g| JsValue::from(g.to_hex()))
+            .collect())
     }
 
     #[wasm_bindgen(js_name = setVerified)]
@@ -429,7 +417,7 @@ impl E2eeDevice {
         let kps = byte_list(key_packages)?;
         let s = self.inner.start_dm(peer, &kps).map_err(to_js)?;
         Ok(Obj::new()
-            .set("groupId", hex(&s.group_id.0))
+            .set("groupId", s.group_id.to_hex())
             .set("peer", s.peer.as_str())
             .set("commit", bytes(&s.commit))
             .set("welcome", bytes(&s.welcome))
@@ -441,7 +429,7 @@ impl E2eeDevice {
     pub fn join_dm(&mut self, welcome: &[u8]) -> Result<JsValue, JsValue> {
         let j = self.inner.join_dm(welcome).map_err(to_js)?;
         Ok(Obj::new()
-            .set("groupId", hex(&j.group_id.0))
+            .set("groupId", j.group_id.to_hex())
             .set("peer", j.peer.as_str())
             .set("members", device_refs(&j.members))
             .done())
@@ -454,7 +442,7 @@ impl E2eeDevice {
             .iter()
             .map(|(id, peer)| {
                 Obj::new()
-                    .set("groupId", hex(&id.0))
+                    .set("groupId", id.to_hex())
                     .set("peer", peer.as_str())
                     .done()
             })
@@ -462,30 +450,30 @@ impl E2eeDevice {
     }
 
     pub fn members(&self, group_id: &str) -> Result<JsValue, JsValue> {
-        let g = GroupIdBytes(unhex("group id", group_id)?);
+        let g = GroupIdBytes::from_hex(group_id).map_err(to_js)?;
         Ok(device_refs(&self.inner.members(&g).map_err(to_js)?))
     }
 
     pub fn epoch(&self, group_id: &str) -> Result<f64, JsValue> {
-        let g = GroupIdBytes(unhex("group id", group_id)?);
+        let g = GroupIdBytes::from_hex(group_id).map_err(to_js)?;
         self.inner.epoch(&g).map(|e| e as f64).map_err(to_js)
     }
 
     #[wasm_bindgen(js_name = isActive)]
     pub fn is_active(&self, group_id: &str) -> Result<bool, JsValue> {
-        let g = GroupIdBytes(unhex("group id", group_id)?);
+        let g = GroupIdBytes::from_hex(group_id).map_err(to_js)?;
         self.inner.is_active(&g).map_err(to_js)
     }
 
     #[wasm_bindgen(js_name = forgetGroup)]
     pub fn forget_group(&mut self, group_id: &str) -> Result<(), JsValue> {
-        let g = GroupIdBytes(unhex("group id", group_id)?);
+        let g = GroupIdBytes::from_hex(group_id).map_err(to_js)?;
         self.inner.forget_group(&g).map_err(to_js)
     }
 
     /// Encrypts a payload given as JSON. Returns the tag values, one per line.
     pub fn encrypt(&mut self, group_id: &str, payload_json: &str) -> Result<Array, JsValue> {
-        let g = GroupIdBytes(unhex("group id", group_id)?);
+        let g = GroupIdBytes::from_hex(group_id).map_err(to_js)?;
         let payload = Payload::from_json(payload_json.as_bytes()).map_err(to_js)?;
         let tags = self.inner.encrypt(&g, &payload).map_err(to_js)?;
         Ok(tags.into_iter().map(JsValue::from).collect())
@@ -494,7 +482,7 @@ impl E2eeDevice {
     /// Encrypts plain text with a new message id. Returns `{ id, tags }`.
     #[wasm_bindgen(js_name = encryptText)]
     pub fn encrypt_text(&mut self, group_id: &str, text: &str) -> Result<JsValue, JsValue> {
-        let g = GroupIdBytes(unhex("group id", group_id)?);
+        let g = GroupIdBytes::from_hex(group_id).map_err(to_js)?;
         let payload = Payload::text(text).map_err(to_js)?;
         let tags = self.inner.encrypt(&g, &payload).map_err(to_js)?;
         Ok(Obj::new()
@@ -519,7 +507,7 @@ impl E2eeDevice {
                     payload,
                 } => Obj::new()
                     .set("kind", "message")
-                    .set("groupId", hex(&group_id.0))
+                    .set("groupId", group_id.to_hex())
                     .set("sender", device_ref(&sender))
                     .set(
                         "payload",
@@ -528,13 +516,13 @@ impl E2eeDevice {
                     .done(),
                 Received::Partial { group_id, have, of } => Obj::new()
                     .set("kind", "partial")
-                    .set("groupId", hex(&group_id.0))
+                    .set("groupId", group_id.to_hex())
                     .set("have", have)
                     .set("of", of)
                     .done(),
                 Received::Own { group_id } => Obj::new()
                     .set("kind", "own")
-                    .set("groupId", hex(&group_id.0))
+                    .set("groupId", group_id.to_hex())
                     .done(),
             },
         )
@@ -546,7 +534,7 @@ impl E2eeDevice {
         group_id: &str,
         key_packages: &Array,
     ) -> Result<JsValue, JsValue> {
-        let g = GroupIdBytes(unhex("group id", group_id)?);
+        let g = GroupIdBytes::from_hex(group_id).map_err(to_js)?;
         let kps = byte_list(key_packages)?;
         Ok(commit(&self.inner.add_devices(&g, &kps).map_err(to_js)?))
     }
@@ -554,7 +542,7 @@ impl E2eeDevice {
     /// Removes devices given as `[{ account, deviceId }]`.
     #[wasm_bindgen(js_name = removeDevices)]
     pub fn remove_devices(&mut self, group_id: &str, devices: &Array) -> Result<JsValue, JsValue> {
-        let g = GroupIdBytes(unhex("group id", group_id)?);
+        let g = GroupIdBytes::from_hex(group_id).map_err(to_js)?;
         let refs = device_ref_list(devices)?;
         Ok(commit(
             &self.inner.remove_devices(&g, &refs).map_err(to_js)?,
@@ -563,19 +551,19 @@ impl E2eeDevice {
 
     #[wasm_bindgen(js_name = selfUpdate)]
     pub fn self_update(&mut self, group_id: &str) -> Result<JsValue, JsValue> {
-        let g = GroupIdBytes(unhex("group id", group_id)?);
+        let g = GroupIdBytes::from_hex(group_id).map_err(to_js)?;
         Ok(commit(&self.inner.self_update(&g).map_err(to_js)?))
     }
 
     #[wasm_bindgen(js_name = confirmCommit)]
     pub fn confirm_commit(&mut self, group_id: &str) -> Result<(), JsValue> {
-        let g = GroupIdBytes(unhex("group id", group_id)?);
+        let g = GroupIdBytes::from_hex(group_id).map_err(to_js)?;
         self.inner.confirm_commit(&g).map_err(to_js)
     }
 
     #[wasm_bindgen(js_name = discardCommit)]
     pub fn discard_commit(&mut self, group_id: &str) -> Result<(), JsValue> {
-        let g = GroupIdBytes(unhex("group id", group_id)?);
+        let g = GroupIdBytes::from_hex(group_id).map_err(to_js)?;
         self.inner.discard_commit(&g).map_err(to_js)
     }
 
@@ -597,7 +585,7 @@ impl E2eeDevice {
             .map(|c| match c {
                 Conversation::Dm { group_id, peer } => Obj::new()
                     .set("kind", "dm")
-                    .set("groupId", hex(&group_id.0))
+                    .set("groupId", group_id.to_hex())
                     .set("peer", peer.as_str())
                     .done(),
                 Conversation::Group {
@@ -605,7 +593,7 @@ impl E2eeDevice {
                     settings: s,
                 } => Obj::new()
                     .set("kind", "group")
-                    .set("groupId", hex(&group_id.0))
+                    .set("groupId", group_id.to_hex())
                     .set("settings", settings(s))
                     .done(),
             })
@@ -619,7 +607,7 @@ impl E2eeDevice {
         let kps = byte_list(key_packages)?;
         let c = self.inner.create_group(title, &kps).map_err(to_js)?;
         Ok(Obj::new()
-            .set("groupId", hex(&c.group_id.0))
+            .set("groupId", c.group_id.to_hex())
             .set("settings", settings(&c.settings))
             .set("members", device_refs(&c.members))
             .set("welcome", bytes(&c.welcome))
@@ -632,7 +620,7 @@ impl E2eeDevice {
     pub fn join_group(&mut self, welcome: &[u8]) -> Result<JsValue, JsValue> {
         let j = self.inner.join_group(welcome).map_err(to_js)?;
         Ok(Obj::new()
-            .set("groupId", hex(&j.group_id.0))
+            .set("groupId", j.group_id.to_hex())
             .set("settings", settings(&j.settings))
             .set("members", device_refs(&j.members))
             .set("inviter", device_ref(&j.inviter))
@@ -837,7 +825,7 @@ impl E2eeDevice {
                     .iter()
                     .map(|(g, d)| {
                         Obj::new()
-                            .set("groupId", hex(&g.0))
+                            .set("groupId", g.to_hex())
                             .set("device", device_ref(d))
                             .done()
                     })

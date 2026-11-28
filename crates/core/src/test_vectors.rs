@@ -4,6 +4,8 @@
 //! `cargo run -p ircord-e2ee --example generate-vectors --features test-vectors`
 //! calls it.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 
 use crate::codec::hex;
@@ -23,6 +25,8 @@ pub const FILES: &[&str] = &[
     "security-codes",
     "groups",
     "handshake",
+    "group-ids",
+    "files",
     "dm",
 ];
 
@@ -79,6 +83,8 @@ pub fn run(name: &str, json: &str) -> R<usize> {
         "security-codes" => security_codes(&v),
         "groups" => groups(&v),
         "handshake" => handshake_vectors(&v),
+        "group-ids" => group_ids(&v),
+        "files" => files(&v),
         "dm" => dm(&v),
         _ => Err(format!("unknown vector file {name}")),
     }
@@ -381,6 +387,62 @@ fn handshake_vectors(v: &Value) -> R<usize> {
     Ok(n)
 }
 
+fn group_ids(v: &Value) -> R<usize> {
+    let mut n = 0;
+    for case in list(v, "valid")? {
+        let text = case.as_str().ok_or("valid cases are strings")?;
+        let id = GroupIdBytes::from_hex(text).map_err(|e| format!("{text}: {e}"))?;
+        check(id.to_hex() == text, || format!("{text}: round trip"))?;
+        n += 1;
+    }
+    for case in list(v, "invalid")? {
+        let text = str_field(case, "id")?;
+        check(GroupIdBytes::from_hex(text).is_err(), || {
+            format!(
+                "accepted {text:?}: {}",
+                str_field(case, "why").unwrap_or("")
+            )
+        })?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+fn files(v: &Value) -> R<usize> {
+    let mut n = 0;
+    for case in list(v, "valid")? {
+        let plain = unhex(str_field(case, "plaintext")?)?;
+        let file = unhex(str_field(case, "file")?)?;
+        let (key, sha256) = (str_field(case, "key")?, str_field(case, "sha256")?);
+        let key_bytes: [u8; crate::FILE_KEY_LEN] = URL_SAFE_NO_PAD
+            .decode(key)
+            .map_err(|e| e.to_string())?
+            .try_into()
+            .map_err(|_| "key is not 32 bytes".to_string())?;
+        let nonce: [u8; crate::FILE_NONCE_LEN] = unhex(str_field(case, "nonce")?)?
+            .try_into()
+            .map_err(|_| "nonce is not 12 bytes".to_string())?;
+        let sealed =
+            crate::file::seal_with(&key_bytes, &nonce, &plain).map_err(|e| e.to_string())?;
+        check(sealed.bytes == file, || "sealed bytes differ".into())?;
+        check(sealed.key == key && sealed.sha256 == sha256, || {
+            "key or sha256 text differs".into()
+        })?;
+        let opened = crate::open_file(&file, key, sha256).map_err(|e| e.to_string())?;
+        check(opened == plain, || "opened bytes differ".into())?;
+        n += 1;
+    }
+    for case in list(v, "invalid")? {
+        let file = unhex(str_field(case, "file")?)?;
+        check(
+            crate::open_file(&file, str_field(case, "key")?, str_field(case, "sha256")?).is_err(),
+            || format!("opened: {}", str_field(case, "why").unwrap_or("")),
+        )?;
+        n += 1;
+    }
+    Ok(n)
+}
+
 fn received_text(r: &Received) -> Option<String> {
     match r {
         Received::Message {
@@ -466,6 +528,8 @@ pub fn generate() -> Vec<(&'static str, String)> {
         ("security-codes", pretty(gen_security_codes())),
         ("groups", pretty(gen_groups())),
         ("handshake", pretty(gen_handshake())),
+        ("group-ids", pretty(gen_group_ids())),
+        ("files", pretty(gen_files())),
         ("dm", pretty(gen_dm())),
     ]
 }
@@ -994,6 +1058,101 @@ fn gen_handshake() -> Value {
         "invalid_objects": invalid_objects,
         "invalid_lines": invalid_lines,
     })
+}
+
+fn gen_group_ids() -> Value {
+    let bytes: Vec<u8> = (0..16).collect();
+    let valid = [
+        hex(&bytes),
+        hex(&[0xff; 16]),
+        "8c2f0a9e41d37b56e0f1a2b3c4d5e6f7".into(),
+    ];
+    let invalid = [
+        ("uppercase", hex(&bytes).to_uppercase()),
+        ("base64url", URL_SAFE_NO_PAD.encode(&bytes)),
+        ("15 bytes", hex(&bytes[..15])),
+        ("17 bytes", hex(&[0; 17])),
+        ("odd length", hex(&bytes)[..31].to_string()),
+        ("prefix", format!("0x{}", hex(&bytes))),
+        ("leading space", format!(" {}", hex(&bytes))),
+        ("trailing newline", format!("{}\n", hex(&bytes))),
+        (
+            "UUID form",
+            format!(
+                "{}-{}-{}-{}-{}",
+                hex(&bytes[..4]),
+                hex(&bytes[4..6]),
+                hex(&bytes[6..8]),
+                hex(&bytes[8..10]),
+                hex(&bytes[10..])
+            ),
+        ),
+        ("empty", String::new()),
+    ]
+    .map(|(why, id)| json!({"why": why, "id": id}));
+    json!({"valid": valid, "invalid": invalid})
+}
+
+fn gen_files() -> Value {
+    let key: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let nonce: [u8; 12] = core::array::from_fn(|i| 0xa0 + i as u8);
+    let dashes = [0xfb; 32];
+    let long: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let mut valid = Vec::new();
+    for (key, nonce, plain) in [
+        (&key, &nonce, &b""[..]),
+        (&key, &nonce, &b"hello, world"[..]),
+        (&dashes, &[0; 12], &long[..]),
+    ] {
+        let s = crate::file::seal_with(key, nonce, plain).expect("small file");
+        valid.push(json!({
+            "plaintext": hex(plain),
+            "key": s.key,
+            "nonce": hex(nonce),
+            "file": hex(&s.bytes),
+            "sha256": s.sha256,
+        }));
+    }
+    let good = crate::file::seal_with(&key, &nonce, b"hello, world").expect("small file");
+    let empty = crate::file::seal_with(&key, &nonce, b"").expect("small file");
+    let rehashed = |why: &str, file: &[u8]| {
+        let sha256 = hex(&<sha2::Sha256 as sha2::Digest>::digest(file));
+        json!({"why": why, "file": hex(file), "key": good.key, "sha256": sha256})
+    };
+    let flip = |i: usize| {
+        let mut b = good.bytes.clone();
+        b[i] ^= 1;
+        b
+    };
+    let other = crate::file::seal_with(&dashes, &nonce, b"hello, world").expect("small file");
+    let mut empty_bent = empty.bytes.clone();
+    empty_bent[27] ^= 1;
+    // The same 32 bytes, with the unused low bits of the last character set.
+    let mut loose_key = good.key.clone();
+    let last = loose_key.pop().expect("key text");
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let at = alphabet.find(last).expect("base64url");
+    loose_key.push(alphabet.as_bytes()[at | 1] as char);
+    let invalid = vec![
+        rehashed("nonce changed", &flip(0)),
+        rehashed("ciphertext changed", &flip(12)),
+        rehashed("tag changed", &flip(good.bytes.len() - 1)),
+        rehashed(
+            "last byte of the tag cut off",
+            &good.bytes[..good.bytes.len() - 1],
+        ),
+        rehashed("empty file, tag changed", &empty_bent),
+        rehashed("shorter than nonce and tag", &good.bytes[..27]),
+        json!({"why": "sha256 of another file", "file": hex(&good.bytes), "key": good.key, "sha256": other.sha256}),
+        json!({"why": "sha256 in uppercase", "file": hex(&good.bytes), "key": good.key, "sha256": good.sha256.to_uppercase()}),
+        json!({"why": "key of another file", "file": hex(&good.bytes), "key": other.key, "sha256": good.sha256}),
+        json!({"why": "key of 31 bytes", "file": hex(&good.bytes), "key": URL_SAFE_NO_PAD.encode(&key[..31]), "sha256": good.sha256}),
+        json!({"why": "key with non-zero trailing bits", "file": hex(&good.bytes), "key": loose_key, "sha256": good.sha256}),
+        json!({"why": "sha256 of 63 digits", "file": hex(&good.bytes), "key": good.key, "sha256": good.sha256[..63]}),
+        json!({"why": "key with padding", "file": hex(&good.bytes), "key": format!("{}=", good.key), "sha256": good.sha256}),
+        json!({"why": "key in standard base64", "file": hex(&other.bytes), "key": STANDARD.encode(dashes).trim_end_matches('=').to_string(), "sha256": other.sha256}),
+    ];
+    json!({"valid": valid, "invalid": invalid})
 }
 
 fn gen_dm() -> Value {

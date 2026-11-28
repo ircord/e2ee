@@ -216,3 +216,22 @@ fn group_device_inputs() {
         fuzz::group_device(&rng.bytes(300));
     }
 }
+
+#[test]
+fn file_and_group_id_parsers() {
+    let mut rng = XorShift(8);
+    let seed = fuzz::file_seed();
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../../test-vectors/group-ids.json")).unwrap();
+    let mut seeds = vec![seed.bytes.clone(), seed.key.into_bytes()];
+    seeds.extend(vector_strings(&v.to_string(), "valid"));
+    for s in &seeds {
+        fuzz::file(s);
+        for m in mutations(s, &mut rng, 300) {
+            fuzz::file(&m);
+        }
+    }
+    for _ in 0..5000 {
+        fuzz::file(&rng.bytes(64));
+    }
+}

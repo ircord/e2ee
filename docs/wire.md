@@ -295,10 +295,10 @@ Fields by type:
 | `control` | `a` | `op`: `encryption-on`, `encryption-off` or `left` |
 
 An attachment is `{url, key, sha256, name, mime, size, width?, height?}`:
-the file is encrypted by the client before upload with `key`
-(base64url); `sha256` is the hex SHA-256 of the encrypted file. A `gif` is
-`{url, width?, height?, title?}`. The file encryption scheme itself is
-outside this version.
+the file at `url` is encrypted as section 6.4 describes, `key` is its file
+key and `sha256` the hash of the encrypted file. `name`, `mime` and `size`
+(in bytes), and an image's `width` and `height`, describe the file before
+encryption. A `gif` is `{url, width?, height?, title?}`.
 
 Unknown fields are ignored. Writers emit the fields above only, in the order
 shown by the test vectors, and omit optional fields at their defaults.
@@ -335,13 +335,39 @@ and a part whose fields other than `text`, `part`, `reply`, `attachments`
 and `gif` differ from the first part received. A device keeps at most 64
 incomplete messages and drops the oldest.
 
+### 6.4 Encrypted files
+
+A client encrypts each file it attaches before it uploads it, so the
+server stores bytes it cannot read:
+
+- **Algorithm.** AES-256-GCM (NIST SP 800-38D) with a 96-bit nonce, a
+  128-bit tag and empty associated data.
+- **Key.** 32 random bytes, made for this one file and never used to
+  encrypt another. The attachment's `key` is its base64url: 43 characters.
+- **Nonce.** 12 random bytes, made for this file.
+- **Uploaded file.** The nonce, then the ciphertext, then the tag:
+  `nonce[12] || ciphertext || tag[16]`, 28 bytes longer than the file.
+- **Hash.** The attachment's `sha256` is the SHA-256 of the whole uploaded
+  file (nonce, ciphertext and tag) as 64 lowercase hex digits.
+
+A receiver downloads the file and MUST check, before decrypting, that the
+lowercase hex of its SHA-256 equals `sha256` as text. It MUST reject the
+file when they differ, when `key` is not 32 bytes in canonical base64url
+(section 2), when the file is shorter than 28 bytes, or when decryption
+fails, and show none of it. Because `key` and `sha256` travel
+inside the signed, encrypted message, the server can neither read the file
+nor replace it with another.
+
+This is the Web Crypto `AES-GCM` algorithm with an `iv` of 12 bytes and the
+default tag length; the core's `seal_file` and `open_file` implement it.
+
 ## 7. MLS profile
 
 | Setting | Value |
 |---|---|
 | Cipher suite | 0x0003 only |
 | Credential | basic, identity = device certificate (3.1) |
-| Group id | 16 random bytes, fixed for the life of the group |
+| Group id | 16 random bytes, fixed for the life of the group; as text, 7.6 |
 | Ratchet tree | in the Welcome (`ratchet_tree` extension) |
 | Padding | application messages padded to a multiple of 64 bytes |
 | Handshake messages sent | as `PrivateMessage` |
@@ -586,6 +612,17 @@ Messages encrypted in the next epoch can arrive before its commit has
 settled; a client retries them after applying the commit. After time
 offline, a client works through commits and messages in position order.
 
+### 7.6 Group id as text
+
+Wherever a group id appears as text, it is its 16 bytes as 32 lowercase hex
+digits, the same form as device ids (section 3) and payload ids
+(section 6). That covers JSON fields (`groupId`), the backend's API paths
+(`/api/v1/e2ee/groups/{groupId}` and `/api/v1/e2ee/groups/{groupId}/commits`),
+query parameters (`?groupId=`), and anything clients exchange with each
+other. A reader MUST reject any other form, such as uppercase or base64url:
+two clients that wrote the same group differently would use different group
+logs. In the binary MLS structures the group id is its 16 bytes.
+
 ## 8. Errors and state
 
 Every operation either succeeds and hands the host a new state blob, or
@@ -611,7 +648,6 @@ saves.
   been checked against.
 - Recovery keys, server-side key backup and history archives: by design
   there are none.
-- The attachment encryption scheme.
 
 ## 10. Test vectors
 
@@ -619,7 +655,9 @@ saves.
 check with the same code (`crates/core/src/test_vectors.rs`): certificates
 and requests from fixed seeds, envelopes, payloads and their canonical form,
 part splitting, security codes, device lists, group settings and rejoin
-requests (`groups.json`), handshake lines and objects (`handshake.json`), and
+requests (`groups.json`), handshake lines and objects (`handshake.json`),
+group ids as text (`group-ids.json`), encrypted files from fixed keys and
+nonces (`files.json`), and
 a DM transcript made natively by the version 1 core that the other build
 replays from the receiving device's saved state, which is also the check
 that a format 1 state opens.
