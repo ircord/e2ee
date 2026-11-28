@@ -1,0 +1,78 @@
+{
+  "invalid": [
+    "",
+    "{}",
+    "[]",
+    "null",
+    "{\"v\":2,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":\"x\"}",
+    "{\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":\"x\"}",
+    "{\"v\":1,\"t\":\"msg\",\"text\":\"x\"}",
+    "{\"v\":1,\"id\":\"00\",\"t\":\"msg\",\"text\":\"x\"}",
+    "{\"v\":1,\"id\":\"000102030405060708090A0B0C0D0E0F\",\"t\":\"msg\",\"text\":\"x\"}",
+    "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"nope\"}",
+    "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\"}",
+    "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":5}",
+    "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":\"x\",\"kind\":\"shout\"}",
+    "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"control\",\"op\":\"pause\"}",
+    "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":\"x\",\"part\":{\"i\":0,\"n\":1}}",
+    "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":\"x\",\"part\":{\"i\":3,\"n\":3}}",
+    "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":\"x\",\"part\":{\"i\":0,\"n\":17}}",
+    "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":\"x\",\"reply\":\"f0e0d0c0b0a090807060504030201000\",\"part\":{\"i\":1,\"n\":2}}",
+    "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"delete\",\"target\":\"f0e0d0c0b0a090807060504030201000\",\"part\":{\"i\":0,\"n\":2}}",
+    "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}"
+  ],
+  "valid": [
+    {
+      "canonical": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":\"hello\"}",
+      "json": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":\"hello\"}"
+    },
+    {
+      "canonical": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":\"waves\",\"kind\":\"action\"}",
+      "json": "{\"t\":\"msg\",\"text\":\"waves\",\"kind\":\"action\",\"id\":\"000102030405060708090a0b0c0d0e0f\",\"v\":1}"
+    },
+    {
+      "canonical": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":\"re\",\"reply\":\"f0e0d0c0b0a090807060504030201000\"}",
+      "json": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":\"re\",\"reply\":\"f0e0d0c0b0a090807060504030201000\"}"
+    },
+    {
+      "canonical": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":\"\",\"attachments\":[{\"url\":\"https://f.example/x\",\"key\":\"AAAA\",\"sha256\":\"00\",\"name\":\"a.png\",\"mime\":\"image/png\",\"size\":3,\"width\":1,\"height\":1}]}",
+      "json": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":\"\",\"attachments\":[{\"url\":\"https://f.example/x\",\"key\":\"AAAA\",\"sha256\":\"00\",\"name\":\"a.png\",\"mime\":\"image/png\",\"size\":3,\"width\":1,\"height\":1}]}"
+    },
+    {
+      "canonical": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":\"\",\"gif\":{\"url\":\"https://g.example/1.gif\",\"title\":\"cat\"}}",
+      "json": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":\"\",\"gif\":{\"url\":\"https://g.example/1.gif\",\"title\":\"cat\"}}"
+    },
+    {
+      "canonical": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"react\",\"target\":\"f0e0d0c0b0a090807060504030201000\",\"emoji\":\"👍\"}",
+      "json": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"react\",\"target\":\"f0e0d0c0b0a090807060504030201000\",\"emoji\":\"👍\"}"
+    },
+    {
+      "canonical": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"react\",\"target\":\"f0e0d0c0b0a090807060504030201000\",\"emoji\":\"👍\",\"remove\":true}",
+      "json": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"react\",\"target\":\"f0e0d0c0b0a090807060504030201000\",\"emoji\":\"👍\",\"remove\":true}"
+    },
+    {
+      "canonical": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"edit\",\"target\":\"f0e0d0c0b0a090807060504030201000\",\"text\":\"fixed\"}",
+      "json": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"edit\",\"target\":\"f0e0d0c0b0a090807060504030201000\",\"text\":\"fixed\"}"
+    },
+    {
+      "canonical": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"delete\",\"target\":\"f0e0d0c0b0a090807060504030201000\"}",
+      "json": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"delete\",\"target\":\"f0e0d0c0b0a090807060504030201000\"}"
+    },
+    {
+      "canonical": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"control\",\"op\":\"encryption-on\"}",
+      "json": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"control\",\"op\":\"encryption-on\"}"
+    },
+    {
+      "canonical": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"control\",\"op\":\"encryption-off\"}",
+      "json": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"control\",\"op\":\"encryption-off\"}"
+    },
+    {
+      "canonical": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":\"part\",\"part\":{\"i\":1,\"n\":3}}",
+      "json": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":\"part\",\"part\":{\"i\":1,\"n\":3}}"
+    },
+    {
+      "canonical": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":\"x\"}",
+      "json": "{\"v\":1,\"id\":\"000102030405060708090a0b0c0d0e0f\",\"t\":\"msg\",\"text\":\"x\",\"future\":\"ignored\"}"
+    }
+  ]
+}
