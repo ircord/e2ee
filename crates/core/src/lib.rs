@@ -43,6 +43,7 @@ mod codec;
 mod device;
 mod envelope;
 mod error;
+mod file;
 mod group;
 pub mod handshake;
 mod identity;
@@ -67,6 +68,7 @@ pub use envelope::{
     TAG_NAME,
 };
 pub use error::{Error, Result};
+pub use file::{FILE_KEY_LEN, FILE_NONCE_LEN, FILE_TAG_LEN, SealedFile, open_file, seal_file};
 pub use group::{
     Admin, DeviceList, GROUP_FORMAT_VERSION, GROUP_SETTINGS_EXTENSION, GroupSettings,
     MAX_GROUP_ACCOUNTS, MAX_GROUP_DEVICES, MAX_LISTED_DEVICES, MAX_TITLE_LEN, RejoinRequest,

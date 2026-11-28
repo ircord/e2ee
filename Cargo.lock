@@ -35,6 +35,7 @@ dependencies = [
  "ctr",
  "ghash",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -798,6 +799,7 @@ dependencies = [
 name = "ircord-e2ee"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "base64",
  "ed25519-dalek",
  "getrandom 0.2.17",

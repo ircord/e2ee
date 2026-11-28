@@ -6,7 +6,8 @@
 use std::sync::OnceLock;
 
 use crate::{
-    CertificateRequest, Device, DeviceCertificate, Envelope, MemoryStorage, Payload, Received,
+    CertificateRequest, Device, DeviceCertificate, Envelope, GroupIdBytes, MemoryStorage, Payload,
+    Received, SealedFile, open_file,
 };
 
 /// `Envelope::parse` on arbitrary text.
@@ -35,6 +36,34 @@ pub fn certificate(data: &[u8]) {
     }
     if let Ok(req) = CertificateRequest::from_bytes(data) {
         assert_eq!(req.to_bytes(), data, "request round trip");
+    }
+}
+
+/// One encrypted file from fixed key and nonce, as a seed.
+pub fn file_seed() -> SealedFile {
+    crate::file::seal_with(&[7; 32], &[9; 12], b"seed file").expect("small file")
+}
+
+/// `open_file` on an arbitrary downloaded file and arbitrary key text, and
+/// `GroupIdBytes::from_hex` on the same text. A file opens only when it is
+/// the sealed one, under its own key; an accepted group id is canonical.
+pub fn file(data: &[u8]) {
+    let seed = file_seed();
+    let rehashed = crate::codec::hex(&<sha2::Sha256 as sha2::Digest>::digest(data));
+    for sha256 in [&seed.sha256, &rehashed] {
+        if let Ok(plain) = open_file(data, &seed.key, sha256) {
+            assert_eq!(data, seed.bytes, "only the sealed file opens");
+            assert_eq!(plain, b"seed file");
+        }
+    }
+    let Ok(text) = core::str::from_utf8(data) else {
+        return;
+    };
+    if open_file(&seed.bytes, text, &seed.sha256).is_ok() {
+        assert_eq!(text, seed.key, "only the file's own key text opens it");
+    }
+    if let Ok(id) = GroupIdBytes::from_hex(text) {
+        assert_eq!(id.to_hex(), text, "an accepted group id is canonical");
     }
 }
 

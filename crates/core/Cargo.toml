@@ -23,6 +23,7 @@ openmls_traits.workspace = true
 openmls_memory_storage.workspace = true
 ed25519-dalek.workspace = true
 sha2.workspace = true
+aes-gcm.workspace = true
 getrandom.workspace = true
 base64.workspace = true
 serde.workspace = true

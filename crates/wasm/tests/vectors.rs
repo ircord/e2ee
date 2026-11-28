@@ -20,6 +20,8 @@ const ALL: &[(&str, &str)] = vectors![
     "security-codes",
     "groups",
     "handshake",
+    "group-ids",
+    "files",
     "dm"
 ];
 
