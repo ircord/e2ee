@@ -1,0 +1,129 @@
+// A live direct message between the wasm build (here, in Node) and a native
+// device (the interop-peer binary, over JSON lines). Run by
+// `tools/wasm.sh interop`:
+//
+//   node interop.mjs <wasm-bindgen nodejs package dir> <interop-peer binary>
+//
+// Exits non-zero on the first mismatch.
+
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+import { createRequire } from "node:module";
+import path from "node:path";
+import assert from "node:assert/strict";
+
+const [pkgDir, peerBin] = process.argv.slice(2);
+if (!pkgDir || !peerBin) {
+  console.error("usage: node interop.mjs <pkg dir> <interop-peer>");
+  process.exit(2);
+}
+const require = createRequire(import.meta.url);
+const wasm = require(path.resolve(pkgDir, "ircord_e2ee_wasm.js"));
+
+const hex = (b) => Buffer.from(b).toString("hex");
+const unhex = (s) => new Uint8Array(Buffer.from(s, "hex"));
+
+// The native device.
+const child = spawn(peerBin, [], { stdio: ["pipe", "pipe", "inherit"] });
+const replies = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+async function native(op, args = {}) {
+  child.stdin.write(JSON.stringify({ op, ...args }) + "\n");
+  const { value, done } = await replies.next();
+  if (done) throw new Error("the native peer exited");
+  const reply = JSON.parse(value);
+  if ("error" in reply) {
+    const err = new Error(`native ${op}: ${reply.error}`);
+    err.code = reply.code;
+    throw err;
+  }
+  return reply.ok;
+}
+
+// The wasm device, with a state store kept in memory.
+function memoryStore() {
+  let state = null;
+  return { load: () => state, save: (s) => { state = new Uint8Array(s); }, get: () => state };
+}
+
+let checks = 0;
+function ok(cond, what) {
+  assert.ok(cond, what);
+  checks++;
+}
+
+const aliceStore = memoryStore();
+let alice = wasm.E2eeDevice.createAccount(aliceStore, "alice");
+await native("create", { account: "bob" });
+
+// 1. Wasm starts a DM with the native device.
+const bobKps = await native("key_packages", { n: 2 });
+const started = alice.startDm("bob", bobKps.slice(0, 1).map(unhex));
+const joined = await native("join", { welcome: hex(started.welcome) });
+ok(joined.group === started.groupId && joined.peer === "alice", "native joined the wasm-made group");
+const g = started.groupId;
+
+async function wasmToNative(text) {
+  const { tags } = alice.encryptText(g, text);
+  let last;
+  for (const tag of tags) last = await native("receive", { tag, account: "alice" });
+  ok(last.kind === "message" && last.text === text, `native read ${JSON.stringify(text.slice(0, 20))}`);
+  return tags.length;
+}
+
+async function nativeToWasm(text) {
+  const tags = await native("encrypt", { group: g, text });
+  let last;
+  for (const tag of tags) last = alice.receive(tag, "bob");
+  ok(last.kind === "message", "wasm got a whole message");
+  ok(JSON.parse(last.payload).text === text, `wasm read ${JSON.stringify(text.slice(0, 20))}`);
+  ok(last.sender.account === "bob", "sender is bob");
+  return tags.length;
+}
+
+await wasmToNative("hello from wasm");
+await nativeToWasm("hello from native");
+await wasmToNative("ünïcödé ✓ 😀");
+ok((await wasmToNative("long from wasm. ".repeat(400))) > 1, "long wasm message was split");
+ok((await nativeToWasm("long from native. ".repeat(400))) > 1, "long native message was split");
+
+// 2. Key updates in both directions.
+const nativeCommit = await native("self_update", { group: g });
+await native("confirm", { group: g });
+const applied = alice.processCommit(unhex(nativeCommit.commit));
+ok(applied.epoch === nativeCommit.epoch + 1, "wasm applied the native commit");
+await wasmToNative("after the native key update");
+const wasmCommit = alice.selfUpdate(g);
+alice.confirmCommit(g);
+const nativeApplied = await native("process_commit", { commit: hex(wasmCommit.commit) });
+ok(nativeApplied.epoch === wasmCommit.epoch + 1, "native applied the wasm commit");
+await nativeToWasm("after the wasm key update");
+
+// 3. A wrong IRC account is refused on both sides.
+const { tags: wrong } = alice.encryptText(g, "x");
+await assert.rejects(native("receive", { tag: wrong[0], account: "mallory" }), (e) => e.code === "sender-mismatch");
+checks++;
+const nativeTags = await native("encrypt", { group: g, text: "y" });
+assert.throws(() => alice.receive(nativeTags[0], "mallory"), (e) => e.code === "sender-mismatch");
+checks++;
+
+// 4. Security codes agree.
+const code = alice.securityCode("bob");
+ok(code.digits === (await native("security_code", { peer: "alice" })), "security codes match");
+ok(hex(alice.pin("bob").identityKey) === (await native("identity_key")), "wasm pinned bob's identity key");
+
+// 5. The wasm device restarts from its saved state and carries on.
+alice.free();
+alice = wasm.E2eeDevice.open(aliceStore);
+await nativeToWasm("after the wasm restart");
+await wasmToNative("still here");
+
+// 6. The native device starts a DM with the wasm device.
+const aliceKps = alice.keyPackages(1);
+const started2 = await native("start_dm", { peer: "alice", kps: [hex(aliceKps[0])] });
+const joined2 = alice.joinDm(unhex(started2.welcome));
+ok(joined2.groupId === started2.group && joined2.peer === "bob", "wasm joined the native-made group");
+const t = await native("encrypt", { group: started2.group, text: "second conversation" });
+ok(JSON.parse(alice.receive(t[0], "bob").payload).text === "second conversation", "second DM works");
+
+child.stdin.end();
+console.log(`interop: ${checks} checks passed between wasm and native`);

@@ -1,0 +1,73 @@
+//! The shared test vectors and the direct message scenarios, run in the
+//! wasm build under Node: `tools/wasm.sh test`.
+#![cfg(target_arch = "wasm32")]
+
+use ircord_e2ee::test_vectors::{FILES, run};
+use ircord_e2ee::{Body, Device, MemoryStorage, Payload, Received};
+use wasm_bindgen_test::wasm_bindgen_test;
+
+macro_rules! vectors {
+    ($($name:literal),* $(,)?) => {
+        &[$(($name, include_str!(concat!("../../../test-vectors/", $name, ".json")))),*]
+    };
+}
+
+const ALL: &[(&str, &str)] = vectors![
+    "certificates",
+    "envelopes",
+    "payloads",
+    "split",
+    "security-codes",
+    "dm"
+];
+
+#[wasm_bindgen_test]
+fn every_vector_file_passes() {
+    assert_eq!(ALL.len(), FILES.len());
+    for (name, json) in ALL {
+        run(name, json).unwrap();
+    }
+}
+
+fn text(r: Received) -> String {
+    match r {
+        Received::Message {
+            payload:
+                Payload {
+                    body: Body::Message { text, .. },
+                    ..
+                },
+            ..
+        } => text,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[wasm_bindgen_test]
+fn dm_round_trip_with_a_key_update_inside_wasm() {
+    let mut alice = Device::create_account(MemoryStorage::new(), "alice").unwrap();
+    let mut bob = Device::create_account(MemoryStorage::new(), "bob").unwrap();
+    let kps = bob.key_packages(1).unwrap();
+    let started = alice.start_dm("bob", &kps).unwrap();
+    let g = started.group_id;
+    bob.join_dm(&started.welcome).unwrap();
+    let tags = alice.encrypt(&g, &Payload::text("hi").unwrap()).unwrap();
+    assert_eq!(text(bob.receive(&tags[0], "alice").unwrap()), "hi");
+    let c = bob.self_update(&g).unwrap();
+    bob.confirm_commit(&g).unwrap();
+    alice.process_commit(&c.commit).unwrap();
+    let long = "wasm ".repeat(1500);
+    let tags = bob
+        .encrypt(&g, &Payload::text(long.clone()).unwrap())
+        .unwrap();
+    assert!(tags.len() > 1);
+    let mut last = None;
+    for t in &tags {
+        last = Some(alice.receive(t, "bob").unwrap());
+    }
+    assert_eq!(text(last.unwrap()), long);
+    assert_eq!(
+        alice.security_code("bob").unwrap(),
+        bob.security_code("alice").unwrap()
+    );
+}

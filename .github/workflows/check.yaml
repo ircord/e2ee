@@ -1,0 +1,74 @@
+name: Encryption core checks
+on:
+  workflow_call:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+# A newer push to a pull request replaces its running checks.
+concurrency:
+  group: e2ee-check-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  native:
+    # Draft pull requests run nothing; marking one ready runs the checks.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: native-${{ hashFiles('Cargo.lock') }}
+          restore-keys: native-
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  wasm:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: wasm-${{ hashFiles('Cargo.lock') }}
+          restore-keys: wasm-
+      - name: Install Rust, the wasm32 target and wasm-bindgen
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy \
+            --target wasm32-unknown-unknown
+          rustup default stable
+          version=$(tools/wasm.sh bindgen-version)
+          name="wasm-bindgen-${version}-x86_64-unknown-linux-musl"
+          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${version}/${name}.tar.gz" \
+            | tar -xz -C "$HOME/.cargo/bin" --strip-components=1 \
+              "${name}/wasm-bindgen" "${name}/wasm-bindgen-test-runner"
+          node --version
+      # Clippy for wasm32, the shared test vectors and DM tests in wasm under
+      # Node, the web and Node packages, and a live native-to-wasm exchange.
+      - run: tools/wasm.sh all

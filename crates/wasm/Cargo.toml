@@ -1,0 +1,24 @@
+[package]
+name = "ircord-e2ee-wasm"
+description = "IRCord's end-to-end encryption core for the browser, through wasm-bindgen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ircord-e2ee.workspace = true
+wasm-bindgen.workspace = true
+js-sys.workspace = true
+
+[dev-dependencies]
+ircord-e2ee = { workspace = true, features = ["test-vectors"] }
+wasm-bindgen-test.workspace = true
+
+[lints]
+workspace = true

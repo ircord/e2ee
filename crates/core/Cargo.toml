@@ -1,0 +1,46 @@
+[package]
+name = "ircord-e2ee"
+description = "IRCord's end-to-end encryption core: identity and device keys, MLS direct messages, and the +ircord/e2ee wire format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Exposes the shared test-vector runner (`test_vectors`) so that the native and
+# the wasm builds run the same vectors.
+test-vectors = []
+# Exposes the parser checks (`fuzz`) that the fuzz targets and
+# tests/parsers.rs run.
+fuzzing = []
+
+[dependencies]
+openmls.workspace = true
+openmls_rust_crypto.workspace = true
+openmls_traits.workspace = true
+openmls_memory_storage.workspace = true
+ed25519-dalek.workspace = true
+sha2.workspace = true
+getrandom.workspace = true
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+postcard.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+openmls = { workspace = true, features = ["js"] }
+getrandom = { workspace = true, features = ["js"] }
+
+[dev-dependencies]
+ircord-e2ee = { workspace = true, features = ["test-vectors", "fuzzing"] }
+
+[lints]
+workspace = true
+
+[[example]]
+name = "generate-vectors"
+required-features = ["test-vectors"]
