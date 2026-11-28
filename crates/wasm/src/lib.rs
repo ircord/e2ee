@@ -7,8 +7,8 @@
 //! to the `StateStore` the page provides after every change.
 
 use ircord_e2ee::{
-    Commit, CommitApplied, Device, DeviceRef, Error, GroupIdBytes, Payload, Received, Storage,
-    Trust,
+    Accepted, Admin, Commit, CommitApplied, Conversation, Device, DeviceId, DeviceRef, Error,
+    GroupIdBytes, GroupSettings, IdentityChange, Payload, Received, Storage, Trust,
 };
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
@@ -101,6 +101,8 @@ fn to_js(e: Error) -> JsValue {
         Error::IdentityChanged { .. } => "identity-changed",
         Error::SenderMismatch { .. } => "sender-mismatch",
         Error::Membership(_) => "membership",
+        Error::NeedsUpdate { .. } => "needs-update",
+        Error::NotAdmin(_) => "not-admin",
         Error::State(_) => "state",
         Error::UnknownGroup => "unknown-group",
         Error::Mls(_) => "mls",
@@ -178,6 +180,34 @@ fn commit(c: &Commit) -> JsValue {
         .done()
 }
 
+fn identity_changes(cs: &[IdentityChange]) -> JsValue {
+    cs.iter()
+        .map(|c| {
+            Obj::new()
+                .set("account", c.account.as_str())
+                .set("pinned", bytes(&c.pinned))
+                .set("presented", bytes(&c.presented))
+                .done()
+        })
+        .collect::<Array>()
+        .into()
+}
+
+fn admin(a: &Admin) -> JsValue {
+    Obj::new()
+        .set("account", a.account.as_str())
+        .set("identityKey", bytes(&a.identity_key))
+        .done()
+}
+
+fn settings(s: &GroupSettings) -> JsValue {
+    Obj::new()
+        .set("title", s.title.as_str())
+        .set("creator", admin(&s.creator))
+        .set("admins", s.admins.iter().map(admin).collect::<Array>())
+        .done()
+}
+
 fn applied(c: &CommitApplied) -> JsValue {
     Obj::new()
         .set("groupId", hex(&c.group_id.0))
@@ -186,7 +216,46 @@ fn applied(c: &CommitApplied) -> JsValue {
         .set("added", device_refs(&c.added))
         .set("removed", device_refs(&c.removed))
         .set("removedSelf", c.removed_self)
+        .set("identityChanges", identity_changes(&c.identity_changes))
+        .set(
+            "settings",
+            c.settings
+                .as_ref()
+                .map(settings)
+                .unwrap_or(JsValue::UNDEFINED),
+        )
         .done()
+}
+
+fn group_id(s: &str) -> Result<GroupIdBytes, JsValue> {
+    Ok(GroupIdBytes(unhex("group id", s)?))
+}
+
+fn strings(list: &Array) -> Result<Vec<String>, JsValue> {
+    list.iter()
+        .map(|v| {
+            v.as_string()
+                .ok_or_else(|| js_error("malformed", "expected an array of strings"))
+        })
+        .collect()
+}
+
+fn device_ref_list(devices: &Array) -> Result<Vec<DeviceRef>, JsValue> {
+    devices
+        .iter()
+        .map(|d| {
+            let field = |k: &str| {
+                Reflect::get(&d, &k.into())
+                    .ok()
+                    .and_then(|v| v.as_string())
+                    .ok_or_else(|| js_error("malformed", "expected { account, deviceId }"))
+            };
+            Ok(DeviceRef {
+                account: field("account")?,
+                device_id: DeviceId::from_hex(&field("deviceId")?).map_err(to_js)?,
+            })
+        })
+        .collect()
 }
 
 /// One device: its keys, trust store and groups.
@@ -486,22 +555,7 @@ impl E2eeDevice {
     #[wasm_bindgen(js_name = removeDevices)]
     pub fn remove_devices(&mut self, group_id: &str, devices: &Array) -> Result<JsValue, JsValue> {
         let g = GroupIdBytes(unhex("group id", group_id)?);
-        let refs = devices
-            .iter()
-            .map(|d| {
-                let field = |k: &str| {
-                    Reflect::get(&d, &k.into())
-                        .ok()
-                        .and_then(|v| v.as_string())
-                        .ok_or_else(|| js_error("malformed", "expected { account, deviceId }"))
-                };
-                Ok(DeviceRef {
-                    account: field("account")?,
-                    device_id: ircord_e2ee::DeviceId::from_hex(&field("deviceId")?)
-                        .map_err(to_js)?,
-                })
-            })
-            .collect::<Result<Vec<_>, JsValue>>()?;
+        let refs = device_ref_list(devices)?;
         Ok(commit(
             &self.inner.remove_devices(&g, &refs).map_err(to_js)?,
         ))
@@ -528,6 +582,268 @@ impl E2eeDevice {
     #[wasm_bindgen(js_name = processCommit)]
     pub fn process_commit(&mut self, commit: &[u8]) -> Result<JsValue, JsValue> {
         Ok(applied(&self.inner.process_commit(commit).map_err(to_js)?))
+    }
+
+    // ----- groups -----
+
+    /// Every conversation: `[{ kind: "dm", groupId, peer }]` and
+    /// `[{ kind: "group", groupId, settings }]`.
+    pub fn conversations(&self) -> Result<Array, JsValue> {
+        Ok(self
+            .inner
+            .conversations()
+            .map_err(to_js)?
+            .iter()
+            .map(|c| match c {
+                Conversation::Dm { group_id, peer } => Obj::new()
+                    .set("kind", "dm")
+                    .set("groupId", hex(&group_id.0))
+                    .set("peer", peer.as_str())
+                    .done(),
+                Conversation::Group {
+                    group_id,
+                    settings: s,
+                } => Obj::new()
+                    .set("kind", "group")
+                    .set("groupId", hex(&group_id.0))
+                    .set("settings", settings(s))
+                    .done(),
+            })
+            .collect())
+    }
+
+    /// Starts a group. Returns `{ groupId, settings, members, welcome }`;
+    /// the Welcome goes to every added account.
+    #[wasm_bindgen(js_name = createGroup)]
+    pub fn create_group(&mut self, title: &str, key_packages: &Array) -> Result<JsValue, JsValue> {
+        let kps = byte_list(key_packages)?;
+        let c = self.inner.create_group(title, &kps).map_err(to_js)?;
+        Ok(Obj::new()
+            .set("groupId", hex(&c.group_id.0))
+            .set("settings", settings(&c.settings))
+            .set("members", device_refs(&c.members))
+            .set("welcome", bytes(&c.welcome))
+            .done())
+    }
+
+    /// Joins a group from a Welcome. Returns `{ groupId, settings, members,
+    /// inviter, identityChanges, rejoined }`.
+    #[wasm_bindgen(js_name = joinGroup)]
+    pub fn join_group(&mut self, welcome: &[u8]) -> Result<JsValue, JsValue> {
+        let j = self.inner.join_group(welcome).map_err(to_js)?;
+        Ok(Obj::new()
+            .set("groupId", hex(&j.group_id.0))
+            .set("settings", settings(&j.settings))
+            .set("members", device_refs(&j.members))
+            .set("inviter", device_ref(&j.inviter))
+            .set("identityChanges", identity_changes(&j.identity_changes))
+            .set("rejoined", j.rejoined)
+            .done())
+    }
+
+    /// `{ title, creator, admins }` of a group.
+    #[wasm_bindgen(js_name = groupSettings)]
+    pub fn group_settings(&self, group_id: &str) -> Result<JsValue, JsValue> {
+        let g = self::group_id(group_id)?;
+        Ok(settings(&self.inner.group_settings(&g).map_err(to_js)?))
+    }
+
+    /// The admins present in a group now: `[{ account, identityKey }]`.
+    pub fn admins(&self, group_id: &str) -> Result<Array, JsValue> {
+        let g = self::group_id(group_id)?;
+        Ok(self
+            .inner
+            .admins(&g)
+            .map_err(to_js)?
+            .iter()
+            .map(admin)
+            .collect())
+    }
+
+    #[wasm_bindgen(js_name = isGroup)]
+    pub fn is_group(&self, group_id: &str) -> Result<bool, JsValue> {
+        self.inner
+            .is_group(&self::group_id(group_id)?)
+            .map_err(to_js)
+    }
+
+    #[wasm_bindgen(js_name = epochAuthenticator)]
+    pub fn epoch_authenticator(&self, group_id: &str) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .epoch_authenticator(&self::group_id(group_id)?)
+            .map_err(to_js)
+    }
+
+    /// Removes every device of the given accounts. Needs an admin.
+    #[wasm_bindgen(js_name = removeAccounts)]
+    pub fn remove_accounts(
+        &mut self,
+        group_id: &str,
+        accounts: &Array,
+    ) -> Result<JsValue, JsValue> {
+        let g = self::group_id(group_id)?;
+        let accounts = strings(accounts)?;
+        Ok(commit(
+            &self.inner.remove_accounts(&g, &accounts).map_err(to_js)?,
+        ))
+    }
+
+    /// Removes an account's devices and adds its new ones in one commit:
+    /// letting a person who started fresh back in. Needs an admin.
+    #[wasm_bindgen(js_name = letBackIn)]
+    pub fn let_back_in(
+        &mut self,
+        group_id: &str,
+        account: &str,
+        key_packages: &Array,
+    ) -> Result<JsValue, JsValue> {
+        let g = self::group_id(group_id)?;
+        let kps = byte_list(key_packages)?;
+        Ok(commit(
+            &self.inner.let_back_in(&g, account, &kps).map_err(to_js)?,
+        ))
+    }
+
+    #[wasm_bindgen(js_name = setGroupTitle)]
+    pub fn set_group_title(&mut self, group_id: &str, title: &str) -> Result<JsValue, JsValue> {
+        let g = self::group_id(group_id)?;
+        Ok(commit(
+            &self.inner.set_group_title(&g, title).map_err(to_js)?,
+        ))
+    }
+
+    #[wasm_bindgen(js_name = setAdmin)]
+    pub fn set_admin(
+        &mut self,
+        group_id: &str,
+        account: &str,
+        admin: bool,
+    ) -> Result<JsValue, JsValue> {
+        let g = self::group_id(group_id)?;
+        Ok(commit(
+            &self.inner.set_admin(&g, account, admin).map_err(to_js)?,
+        ))
+    }
+
+    #[wasm_bindgen(js_name = handOver)]
+    pub fn hand_over(&mut self, group_id: &str, account: &str) -> Result<JsValue, JsValue> {
+        let g = self::group_id(group_id)?;
+        Ok(commit(&self.inner.hand_over(&g, account).map_err(to_js)?))
+    }
+
+    /// Tries the candidate commits for the current epoch in position order
+    /// and applies the first one the core accepts. Returns `{ accepted,
+    /// rejected }`: `accepted` is `undefined` or `{ index, own: true, epoch }`
+    /// or `{ index, own: false, applied }`; `rejected` is `[{ index, code,
+    /// message }]`.
+    #[wasm_bindgen(js_name = applyCandidates)]
+    pub fn apply_candidates(
+        &mut self,
+        group_id: &str,
+        candidates: &Array,
+    ) -> Result<JsValue, JsValue> {
+        let g = self::group_id(group_id)?;
+        let candidates = byte_list(candidates)?;
+        let r = self
+            .inner
+            .apply_candidates(&g, &candidates)
+            .map_err(to_js)?;
+        let accepted = match &r.accepted {
+            None => JsValue::UNDEFINED,
+            Some((i, Accepted::Own { epoch })) => Obj::new()
+                .set("index", *i as f64)
+                .set("own", true)
+                .set("epoch", *epoch as f64)
+                .done(),
+            Some((i, Accepted::Applied(a))) => Obj::new()
+                .set("index", *i as f64)
+                .set("own", false)
+                .set("applied", applied(a))
+                .done(),
+        };
+        let rejected: Array = r
+            .rejected
+            .into_iter()
+            .map(|(i, e)| {
+                let err = to_js(e);
+                let get = |k: &str| Reflect::get(&err, &k.into()).unwrap_or(JsValue::UNDEFINED);
+                Obj::new()
+                    .set("index", i as f64)
+                    .set("code", get("code"))
+                    .set("message", get("message"))
+                    .done()
+            })
+            .collect();
+        Ok(Obj::new()
+            .set("accepted", accepted)
+            .set("rejected", rejected)
+            .done())
+    }
+
+    /// A signed request to be let back into a group this device lost step
+    /// with, for the conversation to see.
+    #[wasm_bindgen(js_name = rejoinRequest)]
+    pub fn rejoin_request(&mut self, group_id: &str) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .rejoin_request(&self::group_id(group_id)?)
+            .map_err(to_js)
+    }
+
+    /// Answers a rejoin request that arrived from `ircAccount`.
+    pub fn readmit(
+        &mut self,
+        group_id: &str,
+        request: &[u8],
+        irc_account: &str,
+    ) -> Result<JsValue, JsValue> {
+        let g = self::group_id(group_id)?;
+        Ok(commit(
+            &self
+                .inner
+                .readmit(&g, request, irc_account)
+                .map_err(to_js)?,
+        ))
+    }
+
+    /// Signs this account's device list from device ids in hex. Needs the
+    /// identity key.
+    #[wasm_bindgen(js_name = signDeviceList)]
+    pub fn sign_device_list(&mut self, device_ids: &Array) -> Result<Vec<u8>, JsValue> {
+        let ids = strings(device_ids)?
+            .iter()
+            .map(|s| DeviceId::from_hex(s).map_err(to_js))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.inner.sign_device_list(&ids).map_err(to_js)
+    }
+
+    /// Checks a signed device list. Returns `{ account, counter, devices,
+    /// stale: [{ groupId, device }] }`.
+    #[wasm_bindgen(js_name = checkDeviceList)]
+    pub fn check_device_list(&mut self, list: &[u8]) -> Result<JsValue, JsValue> {
+        let c = self.inner.check_device_list(list).map_err(to_js)?;
+        Ok(Obj::new()
+            .set("account", c.account.as_str())
+            .set("counter", c.counter as f64)
+            .set(
+                "devices",
+                c.devices
+                    .iter()
+                    .map(|d| JsValue::from(d.to_hex()))
+                    .collect::<Array>(),
+            )
+            .set(
+                "stale",
+                c.stale
+                    .iter()
+                    .map(|(g, d)| {
+                        Obj::new()
+                            .set("groupId", hex(&g.0))
+                            .set("device", device_ref(d))
+                            .done()
+                    })
+                    .collect::<Array>(),
+            )
+            .done())
     }
 }
 

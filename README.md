@@ -14,11 +14,15 @@ the `+ircord/e2ee` message tag. It does no I/O of its own: the client moves
 the bytes it produces to the IRCord backend and to IRC, and stores the state
 blob it hands over.
 
-This first version covers encrypted direct messages: account identity keys,
-device keys and certificates, MLS groups for DMs, the message envelope with
-splitting at the IRC tag budget, payloads, security codes for verification,
-and a storage interface. Keys live only on devices. There is no recovery
-key, no server backup and no history archive.
+It covers encrypted direct messages and groups: account identity keys,
+device keys and certificates, signed device lists, MLS groups for DMs and
+for groups of up to 32 accounts (with a title and admins inside MLS), the
+ordering rule that settles competing commits on every device alike, rejoin
+requests, the message envelope with splitting at the IRC tag budget,
+payloads, security codes for verification, the handshake objects the
+backends carry over IRC, and a storage interface. Keys live only on
+devices. There is no recovery key, no server backup and no history archive.
+Two IRCord servers signed in to one account are detected, not supported.
 
 The wire format is specified in [docs/wire.md](docs/wire.md).
 
@@ -75,6 +79,12 @@ const { groupId, welcome } = device.startDm("bob", bobKeyPackages);
 const { tags } = device.encryptText(groupId, "hello");
 await pending;                                     // durable before the lines go out
 const received = device.receive(tagValue, accountTag);
+
+// Groups: the creator's Welcome goes to every invited account.
+const group = device.createGroup("Weekend plans", keyPackagesOfEveryone);
+// Each device settles an epoch from the candidate commits its backend
+// collected, in the order the IRC server stamped them.
+const { accepted, rejected } = device.applyCandidates(groupId, candidates);
 ```
 
 Errors are thrown as `Error` objects with a `code`, such as

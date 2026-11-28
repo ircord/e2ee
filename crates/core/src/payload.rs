@@ -108,6 +108,8 @@ pub struct Gif {
 pub enum ControlOp {
     EncryptionOn,
     EncryptionOff,
+    /// The sender left the group; an admin removes its devices.
+    Left,
 }
 
 /// What a payload says.

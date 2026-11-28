@@ -7,9 +7,11 @@
 use serde_json::{Value, json};
 
 use crate::codec::hex;
+use crate::handshake::{self, ObjectKind};
 use crate::{
-    AccountIdentity, Body, CertificateRequest, Device, DeviceCertificate, DeviceId, DeviceKey,
-    Envelope, GroupIdBytes, MemoryStorage, Payload, Received, SecurityCode,
+    AccountIdentity, Admin, Body, CertificateRequest, Device, DeviceCertificate, DeviceId,
+    DeviceKey, DeviceList, Envelope, GroupIdBytes, GroupSettings, MemoryStorage, Payload, Received,
+    RejoinRequest, SecurityCode,
 };
 
 /// The vector files, by name. `run` takes one of these names.
@@ -19,6 +21,8 @@ pub const FILES: &[&str] = &[
     "payloads",
     "split",
     "security-codes",
+    "groups",
+    "handshake",
     "dm",
 ];
 
@@ -73,6 +77,8 @@ pub fn run(name: &str, json: &str) -> R<usize> {
         "payloads" => payloads(&v),
         "split" => split(&v),
         "security-codes" => security_codes(&v),
+        "groups" => groups(&v),
+        "handshake" => handshake_vectors(&v),
         "dm" => dm(&v),
         _ => Err(format!("unknown vector file {name}")),
     }
@@ -220,6 +226,161 @@ fn security_codes(v: &Value) -> R<usize> {
     Ok(n)
 }
 
+fn hex_list(v: &Value, k: &str) -> R<Vec<Vec<u8>>> {
+    list(v, k)?
+        .iter()
+        .map(|x| unhex(x.as_str().ok_or("hex strings")?))
+        .collect()
+}
+
+fn u64_field(v: &Value, k: &str) -> R<u64> {
+    v.get(k)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("missing number {k}"))
+}
+
+fn admin_from(v: &Value) -> R<Admin> {
+    Ok(Admin {
+        account: str_field(v, "account")?.to_owned(),
+        identity_key: unhex32(str_field(v, "identity_key")?)?,
+    })
+}
+
+fn invalid_cases(v: &Value, k: &str, accepts: impl Fn(&[u8]) -> bool) -> R<usize> {
+    let mut n = 0;
+    for case in list(v, k)? {
+        let bytes = unhex(str_field(case, "bytes")?)?;
+        check(!accepts(&bytes), || {
+            format!("{k}: accepted {}", str_field(case, "why").unwrap_or(""))
+        })?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Device lists, group settings and rejoin requests.
+fn groups(v: &Value) -> R<usize> {
+    let mut n = 0;
+    for case in list(v, "device_lists")? {
+        let identity = AccountIdentity::from_seed(&unhex32(str_field(case, "identity_seed")?)?);
+        let devices = hex_list(case, "devices")?
+            .into_iter()
+            .map(|d| {
+                d.try_into()
+                    .map(DeviceId)
+                    .map_err(|_| "16-byte ids".to_string())
+            })
+            .collect::<R<Vec<_>>>()?;
+        let list = DeviceList::sign(
+            &identity,
+            str_field(case, "account")?,
+            u64_field(case, "counter")?,
+            &devices,
+        )
+        .map_err(|e| e.to_string())?;
+        let bytes = unhex(str_field(case, "bytes")?)?;
+        check(list.to_bytes() == bytes, || {
+            "device list bytes differ".into()
+        })?;
+        let parsed = DeviceList::from_bytes(&bytes).map_err(|e| e.to_string())?;
+        check(parsed == list, || "device list parse differs".into())?;
+        n += 1;
+    }
+    n += invalid_cases(v, "invalid_device_lists", |b| {
+        DeviceList::from_bytes(b).is_ok()
+    })?;
+    for case in list(v, "settings")? {
+        let settings = GroupSettings {
+            title: str_field(case, "title")?.to_owned(),
+            creator: admin_from(case.get("creator").ok_or("missing creator")?)?,
+            admins: list(case, "admins")?
+                .iter()
+                .map(admin_from)
+                .collect::<R<Vec<_>>>()?,
+        };
+        let bytes = unhex(str_field(case, "bytes")?)?;
+        check(settings.to_bytes() == bytes, || {
+            "settings bytes differ".into()
+        })?;
+        let parsed = GroupSettings::from_bytes(&bytes).map_err(|e| e.to_string())?;
+        check(parsed == settings, || "settings parse differs".into())?;
+        n += 1;
+    }
+    n += invalid_cases(v, "invalid_settings", |b| {
+        GroupSettings::from_bytes(b).is_ok()
+    })?;
+    for case in list(v, "rejoin_requests")? {
+        let key = DeviceKey::from_seed(&unhex32(str_field(case, "device_seed")?)?);
+        let group_id: [u8; 16] = unhex(str_field(case, "group_id")?)?
+            .try_into()
+            .map_err(|_| "16-byte group id")?;
+        let request = RejoinRequest::sign(
+            &key,
+            group_id,
+            u64_field(case, "epoch")?,
+            unhex(str_field(case, "key_package")?)?,
+        );
+        let bytes = unhex(str_field(case, "bytes")?)?;
+        check(request.to_bytes() == bytes, || "rejoin bytes differ".into())?;
+        RejoinRequest::from_bytes(&bytes)
+            .and_then(|r| r.verify(&key.public_key()))
+            .map_err(|e| e.to_string())?;
+        n += 1;
+    }
+    n += invalid_cases(v, "invalid_rejoin_requests", |b| {
+        RejoinRequest::from_bytes(b).is_ok()
+    })?;
+    Ok(n)
+}
+
+/// Handshake objects, and the lines that carry them.
+fn handshake_vectors(v: &Value) -> R<usize> {
+    let kind_of = |case: &Value| -> R<ObjectKind> {
+        ObjectKind::from_letter(str_field(case, "kind")?).map_err(|e| e.to_string())
+    };
+    let mut n = 0;
+    for case in list(v, "objects")? {
+        let kind = kind_of(case)?;
+        let bytes = unhex(str_field(case, "bytes")?)?;
+        let again = handshake::reencode(kind, &bytes).map_err(|e| e.to_string())?;
+        check(again == bytes, || "object does not re-encode".into())?;
+        let transfer: [u8; 16] = unhex(str_field(case, "transfer")?)?
+            .try_into()
+            .map_err(|_| "16-byte transfer")?;
+        let lines = handshake::split(kind, transfer, &bytes).map_err(|e| e.to_string())?;
+        let expected: Vec<&str> = list(case, "lines")?
+            .iter()
+            .map(|l| l.as_str().unwrap_or(""))
+            .collect();
+        check(lines == expected, || "lines differ".into())?;
+        let parsed = lines
+            .iter()
+            .rev()
+            .map(|l| handshake::Line::parse(l))
+            .collect::<crate::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
+        let joined = handshake::join(&parsed).map_err(|e| e.to_string())?;
+        check(joined == (kind, bytes), || "lines do not join".into())?;
+        n += 1;
+    }
+    for case in list(v, "invalid_objects")? {
+        let kind = kind_of(case)?;
+        let bytes = unhex(str_field(case, "bytes")?)?;
+        check(handshake::reencode(kind, &bytes).is_err(), || {
+            format!("accepted object: {}", str_field(case, "why").unwrap_or(""))
+        })?;
+        n += 1;
+    }
+    for case in list(v, "invalid_lines")? {
+        let line = case.as_str().ok_or("invalid lines are strings")?;
+        check(handshake::Line::parse(line).is_err(), || {
+            format!("accepted line {line:?}")
+        })?;
+        n += 1;
+    }
+    Ok(n)
+}
+
 fn received_text(r: &Received) -> Option<String> {
     match r {
         Received::Message {
@@ -303,6 +464,8 @@ pub fn generate() -> Vec<(&'static str, String)> {
         ("payloads", pretty(gen_payloads())),
         ("split", pretty(gen_split())),
         ("security-codes", pretty(gen_security_codes())),
+        ("groups", pretty(gen_groups())),
+        ("handshake", pretty(gen_handshake())),
         ("dm", pretty(gen_dm())),
     ]
 }
@@ -418,6 +581,7 @@ fn gen_payloads() -> Value {
         format!(r#"{{"v":1,"id":"{id}","t":"delete","target":"{other}"}}"#),
         format!(r#"{{"v":1,"id":"{id}","t":"control","op":"encryption-on"}}"#),
         format!(r#"{{"v":1,"id":"{id}","t":"control","op":"encryption-off"}}"#),
+        format!(r#"{{"v":1,"id":"{id}","t":"control","op":"left"}}"#),
         format!(r#"{{"v":1,"id":"{id}","t":"msg","text":"part","part":{{"i":1,"n":3}}}}"#),
         format!(r#"{{"v":1,"id":"{id}","t":"msg","text":"x","future":"ignored"}}"#),
     ];
@@ -523,6 +687,313 @@ fn gen_security_codes() -> Value {
     })
     .collect();
     json!({"cases": cases})
+}
+
+fn flip_last(mut b: Vec<u8>) -> Vec<u8> {
+    let n = b.len();
+    b[n - 1] ^= 1;
+    b
+}
+
+fn with_version(b: &[u8], version: u8) -> Vec<u8> {
+    [&[version][..], &b[1..]].concat()
+}
+
+fn gen_groups() -> Value {
+    let identity = AccountIdentity::from_seed(&[0x11; 32]);
+    let id = |s: u8| DeviceId([s; 16]);
+    let lists = [
+        DeviceList::sign(&identity, "alice", 1, &[id(1)]).expect("list"),
+        DeviceList::sign(&identity, "alice", 7, &[id(3), id(1), id(2)]).expect("list"),
+    ];
+    let device_lists: Vec<Value> = lists
+        .iter()
+        .map(|l| {
+            json!({
+                "identity_seed": hex(&[0x11; 32]),
+                "account": l.account,
+                "counter": l.counter,
+                "devices": l.devices.iter().map(|d| d.to_hex()).collect::<Vec<_>>(),
+                "bytes": hex(&l.to_bytes()),
+            })
+        })
+        .collect();
+    let good = lists[1].to_bytes();
+    // Swap the first two device ids: no longer ascending.
+    let start = 1 + 1 + "alice".len() + 32 + 8 + 1;
+    let mut unsorted = good.clone();
+    unsorted[start..start + 32].rotate_left(16);
+    let invalid_device_lists = vec![
+        json!({"bytes": hex(&flip_last(good.clone())), "why": "bad signature"}),
+        json!({"bytes": hex(&unsorted), "why": "ids not ascending"}),
+        json!({"bytes": hex(&with_version(&good, 2)), "why": "unknown version"}),
+        json!({"bytes": hex(&good[..good.len() - 1]), "why": "truncated"}),
+        json!({"bytes": hex(&[good.clone(), vec![0]].concat()), "why": "trailing byte"}),
+    ];
+
+    let admin = |account: &str, key: u8| Admin {
+        account: account.into(),
+        identity_key: [key; 32],
+    };
+    let admin_json =
+        |a: &Admin| json!({"account": a.account, "identity_key": hex(&a.identity_key)});
+    let all = [
+        GroupSettings {
+            title: "Weekend plans".into(),
+            creator: admin("alice", 1),
+            admins: vec![],
+        },
+        GroupSettings {
+            title: "Ünïcödé ✓".into(),
+            creator: admin("carol", 3),
+            admins: vec![admin("alice", 1), admin("bob", 2)],
+        },
+        GroupSettings {
+            title: String::new(),
+            creator: admin("dave", 4),
+            admins: vec![],
+        },
+    ];
+    let settings: Vec<Value> = all
+        .iter()
+        .map(|s| {
+            json!({
+                "title": s.title,
+                "creator": admin_json(&s.creator),
+                "admins": s.admins.iter().map(admin_json).collect::<Vec<_>>(),
+                "bytes": hex(&s.to_bytes()),
+            })
+        })
+        .collect();
+    let changed = |f: &dyn Fn(&mut GroupSettings)| {
+        let mut s = all[1].clone();
+        f(&mut s);
+        hex(&s.to_bytes())
+    };
+    let invalid_settings = vec![
+        json!({"bytes": changed(&|s| s.admins.reverse()), "why": "admins out of order"}),
+        json!({"bytes": changed(&|s| s.admins = vec![admin("carol", 3)]), "why": "creator listed as admin"}),
+        json!({"bytes": changed(&|s| s.admins.push(admin("bob", 2))), "why": "an admin twice"}),
+        json!({"bytes": changed(&|s| s.title = format!("a{}b", char::from(7u8))), "why": "control character in title"}),
+        json!({"bytes": changed(&|s| s.title = "x".repeat(129)), "why": "title too long"}),
+        json!({"bytes": hex(&[all[0].to_bytes(), vec![0]].concat()), "why": "trailing byte"}),
+        json!({"bytes": hex(&with_version(&all[0].to_bytes(), 2)), "why": "unknown version"}),
+    ];
+
+    let key = DeviceKey::from_seed(&[0x22; 32]);
+    let kp: Vec<u8> = (0..64).collect();
+    let request = RejoinRequest::sign(&key, [0x33; 16], 42, kp.clone()).to_bytes();
+    let rejoin_requests = vec![json!({
+        "device_seed": hex(&[0x22; 32]),
+        "group_id": hex(&[0x33; 16]),
+        "epoch": 42,
+        "key_package": hex(&kp),
+        "bytes": hex(&request),
+    })];
+    let empty_kp = [&request[..1 + 16 + 8], &[0, 0, 0], &[0; 64][..]].concat();
+    let invalid_rejoin_requests = vec![
+        json!({"bytes": hex(&request[..request.len() - 1]), "why": "truncated"}),
+        json!({"bytes": hex(&empty_kp), "why": "empty key package"}),
+        json!({"bytes": hex(&with_version(&request, 2)), "why": "unknown version"}),
+    ];
+    json!({
+        "device_lists": device_lists,
+        "invalid_device_lists": invalid_device_lists,
+        "settings": settings,
+        "invalid_settings": invalid_settings,
+        "rejoin_requests": rejoin_requests,
+        "invalid_rejoin_requests": invalid_rejoin_requests,
+    })
+}
+
+fn gen_handshake() -> Value {
+    use handshake::*;
+    let origin = Some(Origin {
+        time: 1_795_856_196_123,
+        msgid: b"01JD8X2G5K9Q".to_vec(),
+        account: "bob".into(),
+    });
+    let reply = |directory| {
+        DirectoryReply {
+            account: "alice".into(),
+            server: "chat.ircord.com".into(),
+            directory,
+        }
+        .to_bytes()
+        .expect("reply")
+    };
+    let welcome = |kind, replaces, origin, welcome: Vec<u8>| {
+        WelcomeObject {
+            group_id: [9; 16],
+            epoch: 1,
+            kind,
+            replaces,
+            origin,
+            welcome,
+        }
+        .to_bytes()
+        .expect("welcome")
+    };
+    let objects: Vec<(ObjectKind, Vec<u8>)> = vec![
+        (
+            ObjectKind::DirectoryRequest,
+            DirectoryRequest {
+                account: "alice".into(),
+            }
+            .to_bytes(),
+        ),
+        (
+            ObjectKind::DirectoryReply,
+            reply(Directory::Found {
+                identity_key: [1; 32],
+                device_list: vec![2; 100],
+                entries: vec![
+                    DirectoryEntry {
+                        certificate: vec![3; 151],
+                        key_package: vec![4; 431],
+                    },
+                    DirectoryEntry {
+                        certificate: vec![5; 151],
+                        key_package: vec![6; 431],
+                    },
+                ],
+            }),
+        ),
+        (ObjectKind::DirectoryReply, reply(Directory::NotSetUp)),
+        (
+            ObjectKind::Commit,
+            CommitObject {
+                group_id: [7; 16],
+                epoch: 3,
+                origin: None,
+                commit: (0..=255).collect(),
+            }
+            .to_bytes()
+            .expect("commit"),
+        ),
+        (
+            ObjectKind::Commit,
+            CommitObject {
+                group_id: [7; 16],
+                epoch: 4,
+                origin: origin.clone(),
+                commit: vec![8; 1800],
+            }
+            .to_bytes()
+            .expect("commit"),
+        ),
+        (
+            ObjectKind::Welcome,
+            welcome(
+                ConversationKind::Group,
+                None,
+                None,
+                (0..6000).map(|i| (i % 251) as u8).collect(),
+            ),
+        ),
+        (
+            ObjectKind::Welcome,
+            welcome(ConversationKind::Dm, Some([11; 16]), origin, vec![12; 300]),
+        ),
+        (
+            ObjectKind::WelcomeReceipt,
+            WelcomeReceipt {
+                group_id: [9; 16],
+                epoch: 1,
+            }
+            .to_bytes(),
+        ),
+        (
+            ObjectKind::LogRequest,
+            LogRequest {
+                group_id: [7; 16],
+                from_epoch: 2,
+            }
+            .to_bytes(),
+        ),
+        (
+            ObjectKind::RejoinRequest,
+            RejoinRequest::sign(
+                &DeviceKey::from_seed(&[0x22; 32]),
+                [7; 16],
+                2,
+                vec![13; 431],
+            )
+            .to_bytes(),
+        ),
+        (
+            ObjectKind::Notice,
+            Notice {
+                what: NoticeWhat::DeviceList,
+                counter: 8,
+            }
+            .to_bytes(),
+        ),
+    ];
+    let objects: Vec<Value> = objects
+        .into_iter()
+        .enumerate()
+        .map(|(i, (kind, bytes))| {
+            let transfer = [i as u8; 16];
+            json!({
+                "kind": kind.letter().to_string(),
+                "transfer": hex(&transfer),
+                "bytes": hex(&bytes),
+                "lines": split(kind, transfer, &bytes).expect("split"),
+            })
+        })
+        .collect();
+    let receipt = WelcomeReceipt {
+        group_id: [9; 16],
+        epoch: 1,
+    }
+    .to_bytes();
+    // A Welcome's kind byte follows version, group id and epoch.
+    let at = 1 + 16 + 8;
+    let dm = welcome(ConversationKind::Dm, Some([11; 16]), None, vec![1]);
+    let mut group_replacing = dm.clone();
+    group_replacing[at] = 1;
+    let plain = welcome(ConversationKind::Dm, None, None, vec![1]);
+    let mut bad_origin = plain.clone();
+    bad_origin[at + 2] = 2;
+    let mut short_replaces = plain.clone();
+    short_replaces[at + 1] = 1;
+    short_replaces.insert(at + 2, 0);
+    let invalid_objects = vec![
+        json!({"kind": "k", "bytes": hex(&receipt[..receipt.len() - 1]), "why": "truncated"}),
+        json!({"kind": "k", "bytes": hex(&[receipt.clone(), vec![0]].concat()), "why": "trailing byte"}),
+        json!({"kind": "k", "bytes": hex(&with_version(&receipt, 2)), "why": "unknown version"}),
+        json!({"kind": "w", "bytes": hex(&group_replacing), "why": "a group that replaces a DM"}),
+        json!({"kind": "w", "bytes": hex(&short_replaces), "why": "replaces of one byte"}),
+        json!({"kind": "w", "bytes": hex(&bad_origin), "why": "origin flag 2"}),
+        json!({"kind": "n", "bytes": "01030000000000000001", "why": "unknown what"}),
+        json!({"kind": "q", "bytes": "0100", "why": "empty account"}),
+        json!({"kind": "d", "bytes": "0105616c6963650001", "why": "empty server name"}),
+        json!({
+            "kind": "d",
+            "bytes": format!("0105616c696365fe{}01", "61".repeat(254)),
+            "why": "server name of 254 bytes",
+        }),
+    ];
+    let t = "AQEBAQEBAQEBAQEBAQEBAQ";
+    let invalid_lines = vec![
+        format!("1.c.{t}.0.1.YWJj"),
+        format!("h.x.{t}.0.1.YWJj"),
+        format!("h.c.{t}.1.1.YWJj"),
+        format!("h.c.{t}.01.2.YWJj"),
+        format!("h.c.{t}.0.33.YWJj"),
+        format!("h.c.{t}.0.0.YWJj"),
+        format!("h.c.{t}.0.1."),
+        format!("h.c.{t}.0.1.YWJj="),
+        format!("h.c.{t}.0.1.YWJj.YWJj"),
+        "h.c.AQ.0.1.YWJj".to_string(),
+        format!("h.c.{t}.0.1.{}", "A".repeat(3800)),
+    ];
+    json!({
+        "objects": objects,
+        "invalid_objects": invalid_objects,
+        "invalid_lines": invalid_lines,
+    })
 }
 
 fn gen_dm() -> Value {

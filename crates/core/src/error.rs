@@ -47,6 +47,17 @@ pub enum Error {
     #[error("not allowed in this conversation: {0}")]
     Membership(String),
 
+    /// A device's key package predates groups: it does not declare support
+    /// for the group settings extension, so it cannot be added to a group
+    /// until it publishes new key packages.
+    #[error("a device of {account} needs an update to join encrypted groups")]
+    NeedsUpdate { account: String, device_id: String },
+
+    /// The committer of a group change is not allowed to make it: only
+    /// admins add and remove other accounts and change the group's settings.
+    #[error("not allowed in this group: {0}")]
+    NotAdmin(String),
+
     /// The operation needs state this device does not have.
     #[error("{0}")]
     State(&'static str),

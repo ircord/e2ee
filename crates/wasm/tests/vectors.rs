@@ -18,6 +18,8 @@ const ALL: &[(&str, &str)] = vectors![
     "payloads",
     "split",
     "security-codes",
+    "groups",
+    "handshake",
     "dm"
 ];
 
@@ -70,4 +72,32 @@ fn dm_round_trip_with_a_key_update_inside_wasm() {
         alice.security_code("bob").unwrap(),
         bob.security_code("alice").unwrap()
     );
+}
+
+#[wasm_bindgen_test]
+fn group_candidates_settle_alike_inside_wasm() {
+    let mut alice = Device::create_account(MemoryStorage::new(), "alice").unwrap();
+    let mut bob = Device::create_account(MemoryStorage::new(), "bob").unwrap();
+    let mut carol = Device::create_account(MemoryStorage::new(), "carol").unwrap();
+    let kps = [
+        bob.key_packages(1).unwrap().remove(0),
+        carol.key_packages(1).unwrap().remove(0),
+    ];
+    let created = alice.create_group("wasm", &kps).unwrap();
+    let g = created.group_id;
+    bob.join_group(&created.welcome).unwrap();
+    carol.join_group(&created.welcome).unwrap();
+    let b = bob.self_update(&g).unwrap();
+    let c = carol.self_update(&g).unwrap();
+    let candidates = [c.commit, b.commit];
+    for d in [&mut alice, &mut bob, &mut carol] {
+        let r = d.apply_candidates(&g, &candidates).unwrap();
+        assert_eq!(r.accepted.map(|(i, _)| i), Some(0));
+    }
+    let auth = alice.epoch_authenticator(&g).unwrap();
+    assert_eq!(bob.epoch_authenticator(&g).unwrap(), auth);
+    assert_eq!(carol.epoch_authenticator(&g).unwrap(), auth);
+    let tags = carol.encrypt(&g, &Payload::text("won").unwrap()).unwrap();
+    assert_eq!(text(alice.receive(&tags[0], "carol").unwrap()), "won");
+    assert_eq!(text(bob.receive(&tags[0], "carol").unwrap()), "won");
 }

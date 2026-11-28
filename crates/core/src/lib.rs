@@ -9,6 +9,12 @@
 //! The wire format is specified in `docs/wire.md`. This crate is
 //! experimental and has not been reviewed.
 //!
+//! Direct messages are MLS groups of two accounts; groups hold up to 32
+//! accounts, with a title and admins inside MLS. Commits are settled by
+//! [`Device::apply_candidates`]: every device tries the candidates for an
+//! epoch in the order the IRC server stamped them and applies the first one
+//! it accepts, and acceptance depends only on the group and the commit.
+//!
 //! A sketch of a direct message between two accounts:
 //!
 //! ```
@@ -37,6 +43,8 @@ mod codec;
 mod device;
 mod envelope;
 mod error;
+mod group;
+pub mod handshake;
 mod identity;
 mod payload;
 mod provider;
@@ -50,14 +58,19 @@ pub mod fuzz;
 pub mod test_vectors;
 
 pub use device::{
-    Commit, CommitApplied, Device, DeviceRef, DmStarted, GROUP_ID_LEN, GroupIdBytes, Joined,
-    Received,
+    Accepted, Commit, CommitApplied, Conversation, Device, DeviceListChecked, DeviceRef, DmStarted,
+    GROUP_ID_LEN, GroupCreated, GroupIdBytes, GroupJoined, IdentityChange, Joined, Received,
+    Resolution,
 };
 pub use envelope::{
     Class, DEFAULT_TAG_BUDGET, ENVELOPE_VERSION, Envelope, MAX_TAG_VALUE_LEN, PLACEHOLDER_BODY,
     TAG_NAME,
 };
 pub use error::{Error, Result};
+pub use group::{
+    Admin, DeviceList, GROUP_FORMAT_VERSION, GROUP_SETTINGS_EXTENSION, GroupSettings,
+    MAX_GROUP_ACCOUNTS, MAX_GROUP_DEVICES, MAX_LISTED_DEVICES, MAX_TITLE_LEN, RejoinRequest,
+};
 pub use identity::{
     AccountIdentity, CERTIFICATE_VERSION, CertificateRequest, DeviceCertificate, DeviceId,
     DeviceKey, MAX_ACCOUNT_LEN, validate_account,
@@ -68,7 +81,7 @@ pub use payload::{
 };
 pub use security_code::{CODE_DIGITS, SecurityCode, fingerprint};
 pub use storage::{MemoryStorage, Storage};
-pub use trust::{Pin, Trust, TrustStore};
+pub use trust::{ListSeen, Pin, Trust, TrustStore};
 
 /// The one cipher suite every group uses:
 /// `MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519`.
@@ -78,6 +91,10 @@ pub const CIPHERSUITE: openmls::prelude::Ciphersuite =
 /// Application messages are padded to a multiple of this many bytes.
 pub const PADDING: usize = 64;
 
-/// How many past epochs' keys a device keeps, so that a message sent just
-/// before a commit still decrypts after it.
+/// How many past epochs' keys a device keeps in a DM, so that a message sent
+/// just before a commit still decrypts after it.
 pub const MAX_PAST_EPOCHS: usize = 5;
+
+/// How many past epochs' keys a device keeps in a group, where more members
+/// commit and a device catching up works through more epochs.
+pub const GROUP_PAST_EPOCHS: usize = 16;

@@ -140,3 +140,79 @@ fn device_inputs() {
         fuzz::device(&rng.bytes(300));
     }
 }
+
+fn hex_field(case: &serde_json::Value, key: &str) -> Vec<u8> {
+    let hex = case[key].as_str().unwrap();
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn group_parsers() {
+    let mut rng = XorShift(5);
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../../test-vectors/groups.json")).unwrap();
+    for key in [
+        "device_lists",
+        "invalid_device_lists",
+        "settings",
+        "invalid_settings",
+        "rejoin_requests",
+        "invalid_rejoin_requests",
+    ] {
+        for case in v[key].as_array().unwrap() {
+            let seed = hex_field(case, "bytes");
+            fuzz::group(&seed);
+            for m in mutations(&seed, &mut rng, 200) {
+                fuzz::group(&m);
+            }
+        }
+    }
+    for _ in 0..5000 {
+        fuzz::group(&rng.bytes(200));
+    }
+}
+
+#[test]
+fn handshake_parsers() {
+    let mut rng = XorShift(6);
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../../test-vectors/handshake.json")).unwrap();
+    for case in v["objects"].as_array().unwrap() {
+        let seed = hex_field(case, "bytes");
+        fuzz::handshake(&seed);
+        for m in mutations(&seed, &mut rng, 100) {
+            fuzz::handshake(&m);
+        }
+        for line in case["lines"].as_array().unwrap() {
+            let line = line.as_str().unwrap().as_bytes();
+            fuzz::handshake(line);
+            for m in mutations(line, &mut rng, 20) {
+                fuzz::handshake(&m);
+            }
+        }
+    }
+    for line in v["invalid_lines"].as_array().unwrap() {
+        fuzz::handshake(line.as_str().unwrap().as_bytes());
+    }
+    for _ in 0..5000 {
+        fuzz::handshake(&rng.bytes(120));
+    }
+}
+
+#[test]
+fn group_device_inputs() {
+    let mut rng = XorShift(7);
+    let (commit, rejoin) = fuzz::group_seeds();
+    for m in mutations(&commit, &mut rng, 60) {
+        fuzz::group_device(&m);
+    }
+    for m in mutations(&rejoin, &mut rng, 60) {
+        fuzz::group_device(&m);
+    }
+    for _ in 0..100 {
+        fuzz::group_device(&rng.bytes(300));
+    }
+}

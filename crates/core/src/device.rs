@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::envelope::{DEFAULT_TAG_BUDGET, Envelope, MAX_TAG_VALUE_LEN};
 use crate::error::{Error, Result, malformed, mls};
+use crate::group::{DeviceList, GROUP_SETTINGS_EXTENSION, GroupSettings};
 use crate::identity::{
     AccountIdentity, CertificateRequest, DeviceCertificate, DeviceId, DeviceKey, validate_account,
 };
@@ -20,11 +21,15 @@ use crate::payload::{Assembly, MAX_PAYLOAD_LEN, PartBuffer, PartKey, Payload};
 use crate::provider::Provider;
 use crate::security_code::SecurityCode;
 use crate::storage::Storage;
-use crate::trust::{Trust, TrustStore};
-use crate::{CIPHERSUITE, MAX_PAST_EPOCHS, PADDING};
+use crate::trust::{Trust, TrustStore, TrustStoreV1};
+use crate::{CIPHERSUITE, GROUP_PAST_EPOCHS, MAX_PAST_EPOCHS, PADDING};
 
-/// Version of the state blob's layout.
-const STATE_FORMAT: u32 = 1;
+mod groups;
+
+pub use groups::{Accepted, GroupCreated, GroupJoined, Resolution};
+
+/// Version of the state blob's layout. Format 1 (phase 1) still opens.
+const STATE_FORMAT: u32 = 2;
 
 /// Bytes a group id has. Ids are random and fixed for the life of a group.
 pub const GROUP_ID_LEN: usize = 16;
@@ -59,11 +64,78 @@ impl From<&DeviceCertificate> for DeviceRef {
     }
 }
 
+/// Whether a group is a direct message or a group of several accounts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum GroupKind {
+    /// A direct message with this other account.
+    Dm { peer: String },
+    /// A group with settings (title, admins) in its group context.
+    Group,
+}
+
 /// What this device remembers about a group besides its MLS state.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct GroupMeta {
-    /// The other account in this direct message.
-    peer: String,
+    kind: GroupKind,
+    /// The bytes of this device's pending commit, by which it recognises its
+    /// own commit among the candidates for an epoch.
+    pending: Option<Vec<u8>>,
+    /// The key package of this device's outstanding rejoin request. Only a
+    /// Welcome made for it replaces this device's state of the group, and
+    /// the request is dropped once the device follows a commit again.
+    rejoin: Option<Vec<u8>>,
+}
+
+impl GroupMeta {
+    fn new(kind: GroupKind) -> Self {
+        Self {
+            kind,
+            pending: None,
+            rejoin: None,
+        }
+    }
+
+    fn peer(&self) -> Option<&str> {
+        match &self.kind {
+            GroupKind::Dm { peer } => Some(peer),
+            GroupKind::Group => None,
+        }
+    }
+}
+
+/// One of this device's conversations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Conversation {
+    Dm {
+        group_id: GroupIdBytes,
+        peer: String,
+    },
+    Group {
+        group_id: GroupIdBytes,
+        settings: GroupSettings,
+    },
+}
+
+/// An identity key in a group that differs from this device's pin. The
+/// group change that brought it was applied (`docs/wire.md` 7.4.4); the
+/// client shows that the person started fresh, and calls
+/// `Device::accept_identity_change` once the person acknowledges it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IdentityChange {
+    pub account: String,
+    pub pinned: [u8; 32],
+    pub presented: [u8; 32],
+}
+
+/// A signed device list, checked (`Device::check_device_list`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceListChecked {
+    pub account: String,
+    pub counter: u64,
+    pub devices: Vec<DeviceId>,
+    /// Devices of the account that are in one of this device's groups but
+    /// not on the list: to be removed (`docs/wire.md` 7.4.5).
+    pub stale: Vec<(GroupIdBytes, DeviceRef)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -86,6 +158,59 @@ impl Drop for State {
         self.device_seed.zeroize();
         if let Some(seed) = self.identity_seed.as_mut() {
             seed.zeroize();
+        }
+    }
+}
+
+/// A group as state format 1 remembered it: always a direct message.
+#[derive(Deserialize)]
+struct GroupMetaV1 {
+    peer: String,
+}
+
+/// State format 1, as phase 1 cores wrote it.
+#[derive(Deserialize)]
+struct StateV1 {
+    format: u32,
+    account: String,
+    device_id: DeviceId,
+    device_seed: [u8; 32],
+    identity_seed: Option<[u8; 32]>,
+    certificate: Option<Vec<u8>>,
+    trust: TrustStoreV1,
+    groups: BTreeMap<Vec<u8>, GroupMetaV1>,
+    parts: PartBuffer,
+    mls: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Drop for StateV1 {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.device_seed.zeroize();
+        if let Some(seed) = self.identity_seed.as_mut() {
+            seed.zeroize();
+        }
+    }
+}
+
+impl StateV1 {
+    fn upgrade(mut self) -> State {
+        use core::mem::take;
+        let groups = take(&mut self.groups)
+            .into_iter()
+            .map(|(id, m)| (id, GroupMeta::new(GroupKind::Dm { peer: m.peer })))
+            .collect();
+        State {
+            format: STATE_FORMAT,
+            account: take(&mut self.account),
+            device_id: self.device_id,
+            device_seed: self.device_seed,
+            identity_seed: self.identity_seed,
+            certificate: take(&mut self.certificate),
+            trust: take(&mut self.trust).into(),
+            groups,
+            parts: take(&mut self.parts),
+            mls: take(&mut self.mls),
         }
     }
 }
@@ -133,6 +258,11 @@ pub struct CommitApplied {
     pub removed: Vec<DeviceRef>,
     /// This device was removed and can no longer use the group.
     pub removed_self: bool,
+    /// Identity keys in a group that differ from this device's pins. Always
+    /// empty in a DM, where such a commit is refused.
+    pub identity_changes: Vec<IdentityChange>,
+    /// The group's new settings, when the commit changed them.
+    pub settings: Option<GroupSettings>,
 }
 
 /// The outcome of receiving one `+ircord/e2ee` tag.
@@ -171,38 +301,101 @@ pub struct Device<S: Storage> {
     certificate: Option<DeviceCertificate>,
     saved: Vec<u8>,
     tag_budget: usize,
+    /// Tests only: build group commits without the admin rule, to check
+    /// that every other device refuses them.
+    #[cfg(feature = "fuzzing")]
+    skip_own_checks: bool,
 }
 
-/// What every leaf supports: this suite, basic credentials, and the
-/// last-resort key package extension.
+const SETTINGS_TYPE: ExtensionType = ExtensionType::Unknown(GROUP_SETTINGS_EXTENSION);
+
+/// What every leaf supports: this suite, basic credentials, the last-resort
+/// key package extension, and the group settings extension.
 fn capabilities() -> Capabilities {
     Capabilities::new(
         None,
         Some(&[CIPHERSUITE]),
-        Some(&[ExtensionType::LastResort]),
+        Some(&[ExtensionType::LastResort, SETTINGS_TYPE]),
         None,
         Some(&[CredentialType::Basic]),
     )
 }
 
-fn group_config() -> MlsGroupCreateConfig {
+/// The lifetime of every key package this core makes: valid at any clock.
+/// OpenMLS checks a key package's lifetime against the receiver's clock
+/// when it processes an Add, which would make whether a commit is accepted
+/// depend on each device's clock. With this lifetime that check always
+/// passes, and in a group every device refuses an Add whose key package
+/// has any other lifetime (`docs/wire.md` 7.1), so all of them agree.
+fn timeless() -> Lifetime {
+    Lifetime::init(0, u64::MAX)
+}
+
+fn is_timeless(lifetime: &Lifetime) -> bool {
+    lifetime.not_before() == 0 && lifetime.not_after() == u64::MAX
+}
+
+/// Whether a leaf declares support for the group settings extension.
+fn supports_groups(leaf: &LeafNode) -> bool {
+    leaf.capabilities().extensions().contains(&SETTINGS_TYPE)
+}
+
+fn create_config(past_epochs: usize) -> MlsGroupCreateConfigBuilder {
     MlsGroupCreateConfig::builder()
         .ciphersuite(CIPHERSUITE)
         .capabilities(capabilities())
         .use_ratchet_tree_extension(true)
         .padding_size(PADDING)
-        .max_past_epochs(MAX_PAST_EPOCHS)
+        .max_past_epochs(past_epochs)
+        .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
+}
+
+fn join_config(past_epochs: usize) -> MlsGroupJoinConfig {
+    MlsGroupJoinConfig::builder()
+        .use_ratchet_tree_extension(true)
+        .padding_size(PADDING)
+        .max_past_epochs(past_epochs)
         .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
         .build()
 }
 
-fn join_config() -> MlsGroupJoinConfig {
-    MlsGroupJoinConfig::builder()
-        .use_ratchet_tree_extension(true)
-        .padding_size(PADDING)
-        .max_past_epochs(MAX_PAST_EPOCHS)
-        .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
-        .build()
+/// The group context extensions of a group: the required capability and
+/// the settings.
+fn group_extensions(settings: &GroupSettings) -> Result<Extensions<GroupContext>> {
+    Extensions::from_vec(vec![
+        Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
+            &[SETTINGS_TYPE],
+            &[],
+            &[],
+        )),
+        Extension::Unknown(
+            GROUP_SETTINGS_EXTENSION,
+            UnknownExtension(settings.to_bytes()),
+        ),
+    ])
+    .map_err(mls)
+}
+
+/// Reads a group's settings from its group context extensions. `None` for
+/// a DM, which has none. A group's extensions must be exactly the two
+/// that `group_extensions` writes.
+fn settings_in(extensions: &Extensions<GroupContext>) -> Result<Option<GroupSettings>> {
+    let Some(raw) = extensions.unknown(GROUP_SETTINGS_EXTENSION) else {
+        return Ok(None);
+    };
+    let settings = GroupSettings::from_bytes(&raw.0)?;
+    let required = extensions.required_capabilities().is_some_and(|r| {
+        r.extension_types() == [SETTINGS_TYPE]
+            && r.proposal_types().is_empty()
+            && r.credential_types().is_empty()
+    });
+    if !required || extensions.iter().count() != 2 {
+        return Err(malformed(
+            "group settings",
+            "a group's extensions are the required capability and the settings",
+        ));
+    }
+    Ok(Some(settings))
 }
 
 fn ser(what: &'static str, m: &impl TlsSerialize) -> Result<Vec<u8>> {
@@ -299,12 +492,17 @@ impl<S: Storage> Device<S> {
     }
 
     fn decode(bytes: &[u8]) -> Result<State> {
-        let state: State =
-            postcard::from_bytes(bytes).map_err(|e| malformed("device state", e.to_string()))?;
-        if state.format != STATE_FORMAT {
-            return Err(malformed("device state", "unknown format"));
+        let bad = |e: postcard::Error| malformed("device state", e.to_string());
+        let (format, _) = postcard::take_from_bytes::<u32>(bytes).map_err(bad)?;
+        match format {
+            1 => {
+                let v1: StateV1 = postcard::from_bytes(bytes).map_err(bad)?;
+                debug_assert_eq!(v1.format, 1);
+                Ok(v1.upgrade())
+            }
+            STATE_FORMAT => postcard::from_bytes(bytes).map_err(bad),
+            _ => Err(malformed("device state", "unknown format")),
         }
-        Ok(state)
     }
 
     fn assemble(storage: S, mut state: State) -> Result<Self> {
@@ -325,6 +523,8 @@ impl<S: Storage> Device<S> {
             certificate,
             saved: Vec::new(),
             tag_budget: DEFAULT_TAG_BUDGET,
+            #[cfg(feature = "fuzzing")]
+            skip_own_checks: false,
         })
     }
 
@@ -486,6 +686,7 @@ impl<S: Storage> Device<S> {
                 .map(|_| {
                     let bundle = KeyPackage::builder()
                         .leaf_node_capabilities(capabilities())
+                        .key_package_lifetime(timeless())
                         .build(CIPHERSUITE, &d.provider, &d.key, credential.clone())
                         .map_err(mls)?;
                     ser("key package", bundle.key_package())
@@ -500,6 +701,7 @@ impl<S: Storage> Device<S> {
             let credential = d.credential()?;
             let bundle = KeyPackage::builder()
                 .leaf_node_capabilities(capabilities())
+                .key_package_lifetime(timeless())
                 .mark_as_last_resort()
                 .build(CIPHERSUITE, &d.provider, &d.key, credential)
                 .map_err(mls)?;
@@ -527,8 +729,9 @@ impl<S: Storage> Device<S> {
     /// Replaces a pinned identity key after the person acknowledged that the
     /// account started fresh. The verified mark is removed, and the direct
     /// messages with that account are forgotten: their devices belong to the
-    /// old identity, and a new group replaces each of them. Returns the ids
-    /// of the groups it forgot.
+    /// old identity, and a new group replaces each of them. Groups are kept:
+    /// an admin lets the person back in. Returns the ids of the DMs it
+    /// forgot.
     pub fn accept_identity_change(
         &mut self,
         account: &str,
@@ -544,7 +747,7 @@ impl<S: Storage> Device<S> {
                 .state
                 .groups
                 .iter()
-                .filter(|(_, m)| m.peer == account)
+                .filter(|(_, m)| m.peer() == Some(account))
                 .map(|(id, _)| GroupIdBytes(id.clone()))
                 .collect();
             for id in &stale {
@@ -598,7 +801,8 @@ impl<S: Storage> Device<S> {
     /// Checks a member's leaf: a valid certificate for its key, from an
     /// identity that is pinned or seen for the first time. First-seen keys
     /// go into `new_pins`; the caller pins them only if the whole operation
-    /// succeeds.
+    /// succeeds. An identity change is an error: this is the rule for DMs,
+    /// key packages and the directory.
     fn check_leaf(
         &self,
         credential: &Credential,
@@ -633,10 +837,48 @@ impl<S: Storage> Device<S> {
         Ok(cert)
     }
 
-    /// Parses and checks key packages for a direct message with `peer`.
+    /// Checks a leaf in a group: like `check_leaf`, but an identity key
+    /// that differs from the pin is reported in `changes` and accepted, so
+    /// that the outcome does not depend on what this device pinned
+    /// (`docs/wire.md` 7.4.4). A second identity key for one account is
+    /// left to the caller's check of the whole tree.
+    fn check_group_leaf(
+        &self,
+        credential: &Credential,
+        signature_key: &[u8],
+        new_pins: &mut BTreeMap<String, [u8; 32]>,
+        changes: &mut BTreeSet<IdentityChange>,
+    ) -> Result<DeviceCertificate> {
+        let cert = certificate_of(credential, signature_key)?;
+        let pinned = if cert.account == self.state.account {
+            Some(self.own_certificate()?.identity_key)
+        } else {
+            self.state.trust.get(&cert.account).map(|p| p.identity_key)
+        };
+        match pinned {
+            Some(pinned) if pinned != cert.identity_key => {
+                changes.insert(IdentityChange {
+                    account: cert.account.clone(),
+                    pinned,
+                    presented: cert.identity_key,
+                });
+            }
+            Some(_) => {}
+            None => {
+                new_pins
+                    .entry(cert.account.clone())
+                    .or_insert(cert.identity_key);
+            }
+        }
+        Ok(cert)
+    }
+
+    /// Parses and checks key packages for a direct message with `peer`, or
+    /// for a group when `peer` is `None`. A group needs key packages that
+    /// declare support for the group settings extension.
     fn check_key_packages(
         &self,
-        peer: &str,
+        peer: Option<&str>,
         key_packages: &[Vec<u8>],
         new_pins: &mut BTreeMap<String, [u8; 32]>,
     ) -> Result<(Vec<KeyPackage>, Vec<DeviceRef>)> {
@@ -654,11 +896,25 @@ impl<S: Storage> Device<S> {
             let leaf = kp.leaf_node();
             let cert =
                 self.check_leaf(leaf.credential(), leaf.signature_key().as_slice(), new_pins)?;
-            if cert.account != peer && cert.account != self.state.account {
-                return Err(Error::Membership(format!(
-                    "{} is not part of this conversation",
-                    cert.account
-                )));
+            match peer {
+                Some(peer) if cert.account != peer && cert.account != self.state.account => {
+                    return Err(Error::Membership(format!(
+                        "{} is not part of this conversation",
+                        cert.account
+                    )));
+                }
+                None if !supports_groups(leaf) => {
+                    return Err(Error::NeedsUpdate {
+                        account: cert.account.clone(),
+                        device_id: cert.device_id.to_hex(),
+                    });
+                }
+                None if !is_timeless(kp.life_time()) && !self.skipping_own_checks() => {
+                    return Err(Error::Membership(
+                        "a key package for a group must be valid at any time".into(),
+                    ));
+                }
+                _ => {}
             }
             if cert.account == self.state.account && cert.device_id == self.state.device_id {
                 return Err(Error::Membership("a key package of this device".into()));
@@ -670,6 +926,15 @@ impl<S: Storage> Device<S> {
             out.push(kp);
         }
         Ok((out, refs))
+    }
+
+    /// Tests only: whether this device builds commits without the group
+    /// rules (`skip_own_checks_for_tests`).
+    fn skipping_own_checks(&self) -> bool {
+        #[cfg(feature = "fuzzing")]
+        return self.skip_own_checks;
+        #[cfg(not(feature = "fuzzing"))]
+        false
     }
 
     fn meta(&self, group_id: &GroupIdBytes) -> Result<&GroupMeta> {
@@ -711,7 +976,7 @@ impl<S: Storage> Device<S> {
         }
         self.transact(|d| {
             let mut new_pins = BTreeMap::new();
-            let (kps, refs) = d.check_key_packages(peer, key_packages, &mut new_pins)?;
+            let (kps, refs) = d.check_key_packages(Some(peer), key_packages, &mut new_pins)?;
             if !refs.iter().any(|r| r.account == peer) {
                 return Err(Error::Membership(format!("no device of {peer} to add")));
             }
@@ -720,7 +985,7 @@ impl<S: Storage> Device<S> {
             let mut group = MlsGroup::new_with_group_id(
                 &d.provider,
                 &d.key,
-                &group_config(),
+                &create_config(MAX_PAST_EPOCHS).build(),
                 GroupId::from_slice(&group_id),
                 credential,
             )
@@ -733,9 +998,9 @@ impl<S: Storage> Device<S> {
             }
             d.state.groups.insert(
                 group_id.clone(),
-                GroupMeta {
+                GroupMeta::new(GroupKind::Dm {
                     peer: peer.to_owned(),
-                },
+                }),
             );
             Ok(DmStarted {
                 group_id: GroupIdBytes(group_id),
@@ -750,6 +1015,7 @@ impl<S: Storage> Device<S> {
     }
 
     /// Joins a direct message from a Welcome, after checking every member.
+    /// A group's Welcome is refused: see `join_group`.
     pub fn join_dm(&mut self, welcome: &[u8]) -> Result<Joined> {
         self.own_certificate()?;
         self.transact(|d| {
@@ -757,9 +1023,18 @@ impl<S: Storage> Device<S> {
             else {
                 return Err(malformed("welcome", "not a Welcome"));
             };
-            let staged =
-                StagedWelcome::new_from_welcome(&d.provider, &join_config(), welcome, None)
-                    .map_err(mls)?;
+            let staged = StagedWelcome::new_from_welcome(
+                &d.provider,
+                &join_config(MAX_PAST_EPOCHS),
+                welcome,
+                None,
+            )
+            .map_err(mls)?;
+            if staged.group_context().extensions().iter().next().is_some() {
+                return Err(Error::Membership(
+                    "this Welcome is for a group, not a direct message".into(),
+                ));
+            }
             let group_id = staged.group_context().group_id().as_slice().to_vec();
             if group_id.len() != GROUP_ID_LEN {
                 return Err(malformed("welcome", "group id has the wrong length"));
@@ -793,9 +1068,10 @@ impl<S: Storage> Device<S> {
             for (account, key) in new_pins {
                 d.state.trust.pin_new(&account, key);
             }
-            d.state
-                .groups
-                .insert(group_id.clone(), GroupMeta { peer: peer.clone() });
+            d.state.groups.insert(
+                group_id.clone(),
+                GroupMeta::new(GroupKind::Dm { peer: peer.clone() }),
+            );
             members.sort();
             Ok(Joined {
                 group_id: GroupIdBytes(group_id),
@@ -805,13 +1081,50 @@ impl<S: Storage> Device<S> {
         })
     }
 
-    /// The groups this device is in, with the other account of each.
+    /// The direct messages this device is in, with the other account of
+    /// each. Groups are listed by `conversations`.
     pub fn groups(&self) -> Vec<(GroupIdBytes, String)> {
         self.state
             .groups
             .iter()
-            .map(|(id, m)| (GroupIdBytes(id.clone()), m.peer.clone()))
+            .filter_map(|(id, m)| Some((GroupIdBytes(id.clone()), m.peer()?.to_owned())))
             .collect()
+    }
+
+    /// Every conversation this device is in: DMs and groups.
+    pub fn conversations(&self) -> Result<Vec<Conversation>> {
+        self.state
+            .groups
+            .iter()
+            .map(|(id, m)| {
+                let group_id = GroupIdBytes(id.clone());
+                Ok(match &m.kind {
+                    GroupKind::Dm { peer } => Conversation::Dm {
+                        group_id,
+                        peer: peer.clone(),
+                    },
+                    GroupKind::Group => Conversation::Group {
+                        settings: self.group_settings(&group_id)?,
+                        group_id,
+                    },
+                })
+            })
+            .collect()
+    }
+
+    /// Whether a group is a group of several accounts, not a DM.
+    pub fn is_group(&self, group_id: &GroupIdBytes) -> Result<bool> {
+        Ok(self.meta(group_id)?.kind == GroupKind::Group)
+    }
+
+    /// A value every member computes alike for the current epoch: two
+    /// devices with the same value are in the same state of the group.
+    pub fn epoch_authenticator(&self, group_id: &GroupIdBytes) -> Result<Vec<u8>> {
+        Ok(self
+            .load_group(group_id)?
+            .epoch_authenticator()
+            .as_slice()
+            .to_vec())
     }
 
     /// The devices in a group.
@@ -866,6 +1179,9 @@ impl<S: Storage> Device<S> {
         let budget = self.tag_budget;
         self.transact(|d| {
             let mut group = d.load_group(group_id)?;
+            if d.meta(group_id)?.kind == GroupKind::Group {
+                d.check_can_send(&group)?;
+            }
             let class = payload.body.class();
             let mut out = Vec::with_capacity(parts.len());
             for part in &parts {
@@ -968,6 +1284,24 @@ impl<S: Storage> Device<S> {
 
     // ----- group changes -----
 
+    /// Remembers the bytes of the commit this device just made, so that it
+    /// recognises it among the candidates for its epoch.
+    fn hold_pending(&mut self, group_id: &GroupIdBytes, commit: &Commit) -> Result<()> {
+        let meta = self
+            .state
+            .groups
+            .get_mut(&group_id.0)
+            .ok_or(Error::UnknownGroup)?;
+        meta.pending = Some(commit.commit.clone());
+        Ok(())
+    }
+
+    fn clear_pending(&mut self, group_id: &GroupIdBytes) {
+        if let Some(meta) = self.state.groups.get_mut(&group_id.0) {
+            meta.pending = None;
+        }
+    }
+
     fn commit_out(
         group_id: &GroupIdBytes,
         epoch: u64,
@@ -986,17 +1320,19 @@ impl<S: Storage> Device<S> {
         })
     }
 
-    /// Adds devices to a group: the peer's new devices or this account's.
+    /// Adds devices to a conversation. In a DM: the peer's new devices or
+    /// this account's. In a group also devices of new accounts, which needs
+    /// an admin (`docs/wire.md` 7.4.3).
     pub fn add_devices(
         &mut self,
         group_id: &GroupIdBytes,
         key_packages: &[Vec<u8>],
     ) -> Result<Commit> {
         self.transact(|d| {
-            let peer = d.meta(group_id)?.peer.clone();
+            let peer = d.meta(group_id)?.peer().map(str::to_owned);
             let mut new_pins = BTreeMap::new();
-            let (kps, refs) = d.check_key_packages(&peer, key_packages, &mut new_pins)?;
-            if !new_pins.is_empty() {
+            let (kps, refs) = d.check_key_packages(peer.as_deref(), key_packages, &mut new_pins)?;
+            if peer.is_some() && !new_pins.is_empty() {
                 return Err(Error::Membership(
                     "a new account cannot join a direct message".into(),
                 ));
@@ -1015,7 +1351,13 @@ impl<S: Storage> Device<S> {
             let epoch = group.epoch().as_u64();
             let (commit, welcome, group_info) =
                 group.add_members(&d.provider, &d.key, &kps).map_err(mls)?;
-            Self::commit_out(group_id, epoch, &commit, Some(welcome), group_info)
+            d.check_own_commit(group_id, &group)?;
+            for (account, key) in new_pins {
+                d.state.trust.pin_new(&account, key);
+            }
+            let out = Self::commit_out(group_id, epoch, &commit, Some(welcome), group_info)?;
+            d.hold_pending(group_id, &out)?;
+            Ok(out)
         })
     }
 
@@ -1043,7 +1385,10 @@ impl<S: Storage> Device<S> {
             let (commit, welcome, group_info) = group
                 .remove_members(&d.provider, &d.key, &leaves)
                 .map_err(mls)?;
-            Self::commit_out(group_id, epoch, &commit, welcome, group_info)
+            d.check_own_commit(group_id, &group)?;
+            let out = Self::commit_out(group_id, epoch, &commit, welcome, group_info)?;
+            d.hold_pending(group_id, &out)?;
+            Ok(out)
         })
     }
 
@@ -1058,56 +1403,134 @@ impl<S: Storage> Device<S> {
                 .map_err(mls)?;
             let (commit, welcome, group_info) = bundle.into_contents();
             let welcome = welcome.map(|w| MlsMessageOut::from_welcome(w, ProtocolVersion::Mls10));
-            Self::commit_out(group_id, epoch, &commit, welcome, group_info)
+            d.check_own_commit(group_id, &group)?;
+            let out = Self::commit_out(group_id, epoch, &commit, welcome, group_info)?;
+            d.hold_pending(group_id, &out)?;
+            Ok(out)
         })
     }
 
-    /// The group log accepted this device's pending commit: apply it.
+    /// The group log accepted this device's pending commit: apply it. Only
+    /// for a DM whose log is one backend's database (`docs/wire.md` 7.3);
+    /// everywhere else `apply_candidates` decides.
     pub fn confirm_commit(&mut self, group_id: &GroupIdBytes) -> Result<()> {
+        if self.meta(group_id)?.kind == GroupKind::Group {
+            return Err(Error::State(
+                "a group settles commits with apply_candidates, not confirm_commit",
+            ));
+        }
         self.transact(|d| {
             let mut group = d.load_group(group_id)?;
             if group.pending_commit().is_none() {
                 return Err(Error::State("no pending commit"));
             }
-            group.merge_pending_commit(&d.provider).map_err(mls)
+            group.merge_pending_commit(&d.provider).map_err(mls)?;
+            d.clear_pending(group_id);
+            Ok(())
         })
     }
 
     /// The group log rejected this device's pending commit (another commit
-    /// won the epoch): drop it, process the winner, and try again.
+    /// won the epoch): drop it, process the winner, and try again. In a
+    /// group, use it only for a commit that was never sent: a sent commit
+    /// may still win, and `apply_candidates` settles it.
     pub fn discard_commit(&mut self, group_id: &GroupIdBytes) -> Result<()> {
         self.transact(|d| {
             let mut group = d.load_group(group_id)?;
             group
                 .clear_pending_commit(d.provider.storage())
-                .map_err(mls)
+                .map_err(mls)?;
+            d.clear_pending(group_id);
+            Ok(())
         })
     }
 
-    /// Applies a commit from the group log that another device made.
+    /// Applies one commit that another device made. A device holding a
+    /// pending commit settles the epoch with `apply_candidates` instead.
     pub fn process_commit(&mut self, commit: &[u8]) -> Result<CommitApplied> {
         let message = parse_message("commit", commit)?;
         let protocol = message.try_into_protocol_message().map_err(mls)?;
         let group_id = GroupIdBytes(protocol.group_id().as_slice().to_vec());
         self.transact(|d| {
-            let mut group = d.load_group(&group_id)?;
+            let group = d.load_group(&group_id)?;
             if group.pending_commit().is_some() {
                 return Err(Error::State(
                     "this device has a pending commit: confirm or discard it first",
                 ));
             }
-            let peer = d.meta(&group_id)?.peer.clone();
-            let processed = group.process_message(&d.provider, protocol).map_err(mls)?;
-            let Sender::Member(committer_index) = *processed.sender() else {
-                return Err(Error::Membership(
-                    "only members commit to a direct message".into(),
+            d.apply_commit(&group_id, group, protocol)
+        })
+    }
+
+    /// Processes, checks and merges a commit from another member. Runs
+    /// inside a transaction: any error leaves the device as it was.
+    fn apply_commit(
+        &mut self,
+        group_id: &GroupIdBytes,
+        mut group: MlsGroup,
+        protocol: ProtocolMessage,
+    ) -> Result<CommitApplied> {
+        let kind = self.meta(group_id)?.kind.clone();
+        let processed = group
+            .process_message(&self.provider, protocol)
+            .map_err(mls)?;
+        let Sender::Member(committer_index) = *processed.sender() else {
+            return Err(Error::Membership("only members commit".into()));
+        };
+        let staged = match processed.into_content() {
+            ProcessedMessageContent::StagedCommitMessage(staged) => staged,
+            ProcessedMessageContent::OwnPrivateMessage => {
+                return Err(Error::State(
+                    "a commit in this device's name that is not its pending commit",
                 ));
-            };
-            let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content()
-            else {
-                return Err(malformed("commit", "not a commit"));
-            };
-            let members: BTreeMap<_, _> = d.member_certificates(&group)?.into_iter().collect();
+            }
+            _ => return Err(malformed("commit", "not a commit")),
+        };
+        let check = match &kind {
+            GroupKind::Dm { peer } => {
+                self.check_dm_commit(&group, committer_index, &staged, peer)?
+            }
+            GroupKind::Group => self.check_group_commit(&group, committer_index, &staged)?,
+        };
+        let me = DeviceRef {
+            account: self.state.account.clone(),
+            device_id: self.state.device_id,
+        };
+        let removed_self = check.removed.contains(&me);
+        group
+            .merge_staged_commit(&self.provider, *staged)
+            .map_err(mls)?;
+        for (account, key) in check.new_pins {
+            self.state.trust.pin_new(&account, key);
+        }
+        if let Some(meta) = self.state.groups.get_mut(&group_id.0) {
+            meta.pending = None;
+            meta.rejoin = None;
+        }
+        Ok(CommitApplied {
+            group_id: group_id.clone(),
+            epoch: group.epoch().as_u64(),
+            committer: DeviceRef::from(&check.committer),
+            added: check.added,
+            removed: check.removed,
+            removed_self,
+            identity_changes: check.identity_changes,
+            settings: check.settings,
+        })
+    }
+
+    /// The rules of a DM for a commit another member made
+    /// (`docs/wire.md` 7.3).
+    fn check_dm_commit(
+        &self,
+        group: &MlsGroup,
+        committer_index: LeafNodeIndex,
+        staged: &StagedCommit,
+        peer: &str,
+    ) -> Result<CommitCheck> {
+        let d = self;
+        {
+            let members: BTreeMap<_, _> = d.member_certificates(group)?.into_iter().collect();
             let committer = members
                 .get(&committer_index)
                 .ok_or_else(|| malformed("commit", "unknown committer"))?
@@ -1193,24 +1616,26 @@ impl<S: Storage> Device<S> {
                     return Err(Error::Membership("a commit adds a device twice".into()));
                 }
             }
-            let me = DeviceRef {
-                account: d.state.account.clone(),
-                device_id: d.state.device_id,
-            };
-            let removed_self = removed.contains(&me);
-            group
-                .merge_staged_commit(&d.provider, *staged)
-                .map_err(mls)?;
             added.sort();
             removed.sort();
-            Ok(CommitApplied {
-                group_id: group_id.clone(),
-                epoch: group.epoch().as_u64(),
-                committer: DeviceRef::from(&committer),
+            Ok(CommitCheck {
+                committer,
                 added,
                 removed,
-                removed_self,
+                new_pins,
+                identity_changes: Vec::new(),
+                settings: None,
             })
-        })
+        }
     }
+}
+
+/// What checking a commit found, before it is merged.
+struct CommitCheck {
+    committer: DeviceCertificate,
+    added: Vec<DeviceRef>,
+    removed: Vec<DeviceRef>,
+    new_pins: BTreeMap<String, [u8; 32]>,
+    identity_changes: Vec<IdentityChange>,
+    settings: Option<GroupSettings>,
 }
