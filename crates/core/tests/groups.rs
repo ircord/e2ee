@@ -1,0 +1,859 @@
+//! Group tests: several accounts, candidate commits, the admin rule,
+//! identity changes, device lists, rejoining, and state from phase 1.
+
+use ircord_e2ee::*;
+
+type Dev = Device<MemoryStorage>;
+
+fn account(name: &str) -> Dev {
+    Device::create_account(MemoryStorage::new(), name).unwrap()
+}
+
+/// A further device of `first`'s account, certified by `first`.
+fn another_device(first: &Dev) -> Dev {
+    let mut d = Device::create_device(MemoryStorage::new(), first.account()).unwrap();
+    let cert = first
+        .certify_device(&d.certificate_request().unwrap().to_bytes())
+        .unwrap();
+    d.install_certificate(&cert.to_bytes()).unwrap();
+    d
+}
+
+fn kp(d: &mut Dev) -> Vec<u8> {
+    d.key_packages(1).unwrap().remove(0)
+}
+
+fn text(p: &Received) -> &str {
+    match p {
+        Received::Message {
+            payload:
+                Payload {
+                    body: Body::Message { text, .. },
+                    ..
+                },
+            ..
+        } => text,
+        other => panic!("expected a text message, got {other:?}"),
+    }
+}
+
+/// `from` says `msg`; every device in `to` reads it.
+fn say(from: &mut Dev, to: &mut [&mut Dev], g: &GroupIdBytes, msg: &str) {
+    let tags = from.encrypt(g, &Payload::text(msg).unwrap()).unwrap();
+    let account = from.account().to_owned();
+    for d in to.iter_mut() {
+        assert_eq!(
+            text(&d.receive(&tags[0], &account).unwrap()),
+            msg,
+            "{} reads {account}",
+            d.account()
+        );
+    }
+}
+
+/// Every device ends at the same epoch with the same epoch authenticator.
+fn assert_same_state(devs: &[&Dev], g: &GroupIdBytes) {
+    let first = devs[0].epoch_authenticator(g).unwrap();
+    let epoch = devs[0].epoch(g).unwrap();
+    for d in devs {
+        assert_eq!(d.epoch(g).unwrap(), epoch, "{} epoch", d.account());
+        assert_eq!(
+            d.epoch_authenticator(g).unwrap(),
+            first,
+            "{} state",
+            d.account()
+        );
+    }
+}
+
+/// Every device settles the epoch from the same candidates. Returns the
+/// index every one of them accepted.
+fn settle(devs: &mut [&mut Dev], g: &GroupIdBytes, candidates: &[Vec<u8>]) -> usize {
+    let mut winner = None;
+    for d in devs.iter_mut() {
+        let r = d.apply_candidates(g, candidates).unwrap();
+        let (i, _) = r
+            .accepted
+            .unwrap_or_else(|| panic!("{} accepted no candidate: {:?}", d.account(), r.rejected));
+        assert_eq!(
+            *winner.get_or_insert(i),
+            i,
+            "{} picked another",
+            d.account()
+        );
+    }
+    winner.unwrap()
+}
+
+/// Alice (two devices, creator), Bob and Carol (one each) in a group.
+struct Three {
+    a1: Dev,
+    a2: Dev,
+    b1: Dev,
+    c1: Dev,
+    g: GroupIdBytes,
+}
+
+fn three() -> Three {
+    let mut a1 = account("alice");
+    let mut a2 = another_device(&a1);
+    let mut b1 = account("bob");
+    let mut c1 = account("carol");
+    let created = a1
+        .create_group("Weekend plans", &[kp(&mut a2), kp(&mut b1), kp(&mut c1)])
+        .unwrap();
+    assert_eq!(created.members.len(), 4);
+    for d in [&mut a2, &mut b1, &mut c1] {
+        let j = d.join_group(&created.welcome).unwrap();
+        assert_eq!(j.group_id, created.group_id);
+        assert_eq!(j.settings.title, "Weekend plans");
+        assert_eq!(j.settings.creator.account, "alice");
+        assert_eq!(j.inviter.account, "alice");
+        assert!(j.identity_changes.is_empty());
+        assert!(!j.rejoined);
+    }
+    let g = created.group_id;
+    assert_same_state(&[&a1, &a2, &b1, &c1], &g);
+    Three { a1, a2, b1, c1, g }
+}
+
+/// The gate of the phase 2 build plan: in a group of three accounts, two
+/// devices commit for the same epoch at once. Every device, the two
+/// committers included, tries the two candidates in position order and
+/// accepts the first; with either order, all end in the same state.
+#[test]
+fn competing_commits_settle_alike_in_either_order() {
+    for order in [[0, 1], [1, 0]] {
+        let Three {
+            mut a1,
+            mut a2,
+            mut b1,
+            mut c1,
+            g,
+        } = three();
+        let mut b2 = another_device(&b1);
+        let epoch = b1.epoch(&g).unwrap();
+        // Bob adds his second device; Carol updates her key. Both name the
+        // same epoch.
+        let bob = b1.add_devices(&g, &[kp(&mut b2)]).unwrap();
+        let carol = c1.self_update(&g).unwrap();
+        assert_eq!((bob.epoch, carol.epoch), (epoch, epoch));
+        let commits = [bob.commit.clone(), carol.commit.clone()];
+        let candidates = [commits[order[0]].clone(), commits[order[1]].clone()];
+
+        let won = settle(&mut [&mut a1, &mut a2, &mut b1, &mut c1], &g, &candidates);
+        assert_eq!(won, 0, "the first acceptable candidate wins");
+        assert_same_state(&[&a1, &a2, &b1, &c1], &g);
+        assert_eq!(a1.epoch(&g).unwrap(), epoch + 1);
+
+        // The committer that lost dropped its own commit and retries at the
+        // new epoch; the winner's added device joins if Bob won.
+        if order[0] == 0 {
+            b2.join_group(bob.welcome.as_ref().unwrap()).unwrap();
+            let again = c1.self_update(&g).unwrap();
+            assert_eq!(again.epoch, epoch + 1);
+            settle(
+                &mut [&mut a1, &mut a2, &mut b1, &mut b2, &mut c1],
+                &g,
+                &[again.commit],
+            );
+            assert_same_state(&[&a1, &a2, &b1, &b2, &c1], &g);
+            say(&mut b2, &mut [&mut a1, &mut a2, &mut c1], &g, "bob's phone");
+        } else {
+            let again = b1.add_devices(&g, &[kp(&mut b2)]).unwrap();
+            assert_eq!(again.epoch, epoch + 1);
+            settle(
+                &mut [&mut a1, &mut a2, &mut b1, &mut c1],
+                &g,
+                &[again.commit],
+            );
+            b2.join_group(again.welcome.as_ref().unwrap()).unwrap();
+            assert_same_state(&[&a1, &a2, &b1, &b2, &c1], &g);
+        }
+        say(
+            &mut c1,
+            &mut [&mut a1, &mut a2, &mut b1, &mut b2],
+            &g,
+            "in step",
+        );
+        say(&mut a2, &mut [&mut a1, &mut b1, &mut c1], &g, "all of us");
+    }
+}
+
+#[test]
+fn an_invalid_first_candidate_is_skipped_by_every_device() {
+    let Three {
+        mut a1,
+        mut a2,
+        mut b1,
+        mut c1,
+        g,
+    } = three();
+    // Carol is no admin. Her core refuses to remove Bob ...
+    assert!(matches!(
+        c1.remove_accounts(&g, &["bob".into()]),
+        Err(Error::NotAdmin(_))
+    ));
+    // ... so a tampered core makes the commit, and every device refuses it.
+    let saved = c1.export_state().to_vec();
+    let mut rogue = Device::open(MemoryStorage::with_state(saved)).unwrap();
+    rogue.skip_own_checks_for_tests();
+    let bad = rogue.remove_accounts(&g, &["bob".into()]).unwrap();
+    let mut tampered = a2.self_update(&g).unwrap().commit;
+    a2.discard_commit(&g).unwrap();
+    let n = tampered.len();
+    tampered[n - 1] ^= 1;
+    let good = b1.self_update(&g).unwrap();
+
+    let candidates = [bad.commit, tampered, good.commit];
+    for d in [&mut a1, &mut a2, &mut c1] {
+        let r = d.apply_candidates(&g, &candidates).unwrap();
+        assert_eq!(r.accepted.as_ref().map(|(i, _)| *i), Some(2));
+        if d.account() == "alice" {
+            assert!(matches!(r.rejected[0], (0, Error::NotAdmin(_))), "{r:?}");
+        }
+        assert_eq!(r.rejected[1].0, 1);
+    }
+    let r = b1.apply_candidates(&g, &candidates).unwrap();
+    assert!(matches!(r.accepted, Some((2, Accepted::Own { .. }))));
+    assert_same_state(&[&a1, &a2, &b1, &c1], &g);
+    say(&mut b1, &mut [&mut a1, &mut a2, &mut c1], &g, "still here");
+}
+
+#[test]
+fn a_device_never_accepts_its_own_commit_once_dropped() {
+    let Three {
+        mut b1, mut c1, g, ..
+    } = three();
+    let bob = b1.self_update(&g).unwrap();
+    b1.discard_commit(&g).unwrap();
+    // The commit is valid for everyone else; Bob can no longer read it,
+    // so he refuses it rather than guess (he then asks to rejoin).
+    assert!(
+        c1.apply_candidates(&g, core::slice::from_ref(&bob.commit))
+            .unwrap()
+            .accepted
+            .is_some()
+    );
+    let r = b1.apply_candidates(&g, &[bob.commit]).unwrap();
+    assert!(r.accepted.is_none());
+    assert!(matches!(r.rejected[0], (0, Error::State(_))));
+}
+
+#[test]
+fn a_group_of_four_accounts_and_seven_devices() {
+    let mut a1 = account("alice");
+    let mut a2 = another_device(&a1);
+    let mut b1 = account("bob");
+    let mut b2 = another_device(&b1);
+    let mut c1 = account("carol");
+    let mut c2 = another_device(&c1);
+    let mut d1 = account("dave");
+    let created = a1
+        .create_group(
+            "Four",
+            &[
+                kp(&mut a2),
+                kp(&mut b1),
+                kp(&mut b2),
+                kp(&mut c1),
+                kp(&mut c2),
+            ],
+        )
+        .unwrap();
+    for d in [&mut a2, &mut b1, &mut b2, &mut c1, &mut c2] {
+        d.join_group(&created.welcome).unwrap();
+    }
+    let g = created.group_id;
+    say(
+        &mut c2,
+        &mut [&mut a1, &mut a2, &mut b1, &mut b2, &mut c1],
+        &g,
+        "hello group",
+    );
+
+    // Alice adds Dave.
+    let add = a1.add_devices(&g, &[kp(&mut d1)]).unwrap();
+    settle(
+        &mut [&mut a1, &mut a2, &mut b1, &mut b2, &mut c1, &mut c2],
+        &g,
+        core::slice::from_ref(&add.commit),
+    );
+    d1.join_group(add.welcome.as_ref().unwrap()).unwrap();
+    assert_eq!(a1.members(&g).unwrap().len(), 7);
+    say(
+        &mut d1,
+        &mut [&mut a1, &mut a2, &mut b1, &mut b2, &mut c1, &mut c2],
+        &g,
+        "hi, I'm dave",
+    );
+
+    // Alice renames the group and makes Bob an admin.
+    let rename = a1.set_group_title(&g, "Four of us").unwrap();
+    let r = settle(
+        &mut [
+            &mut a1, &mut a2, &mut b1, &mut b2, &mut c1, &mut c2, &mut d1,
+        ],
+        &g,
+        &[rename.commit],
+    );
+    assert_eq!(r, 0);
+    assert_eq!(d1.group_settings(&g).unwrap().title, "Four of us");
+    let admin = a1.set_admin(&g, "bob", true).unwrap();
+    let mut seen = None;
+    for d in [&mut a2, &mut b1, &mut b2, &mut c1, &mut c2, &mut d1] {
+        let r = d
+            .apply_candidates(&g, core::slice::from_ref(&admin.commit))
+            .unwrap();
+        let Some((0, Accepted::Applied(applied))) = r.accepted else {
+            panic!("{r:?}")
+        };
+        seen = applied.settings;
+    }
+    a1.apply_candidates(&g, &[admin.commit]).unwrap();
+    assert_eq!(seen.unwrap().admins[0].account, "bob");
+    assert_eq!(c1.admins(&g).unwrap().len(), 2);
+
+    // Bob, now an admin, removes Carol: her devices read nothing after.
+    let remove = b1.remove_accounts(&g, &["carol".into()]).unwrap();
+    let mut c_seen = None;
+    for d in [&mut c1, &mut c2] {
+        let r = d
+            .apply_candidates(&g, core::slice::from_ref(&remove.commit))
+            .unwrap();
+        let Some((0, Accepted::Applied(applied))) = r.accepted else {
+            panic!("{r:?}")
+        };
+        assert!(applied.removed_self);
+        c_seen = Some(applied.removed.len());
+    }
+    assert_eq!(c_seen, Some(2));
+    settle(
+        &mut [&mut a1, &mut a2, &mut b1, &mut b2, &mut d1],
+        &g,
+        &[remove.commit],
+    );
+    assert!(!c1.is_active(&g).unwrap());
+    let tags = a1
+        .encrypt(&g, &Payload::text("without carol").unwrap())
+        .unwrap();
+    assert!(c1.receive(&tags[0], "alice").is_err());
+    assert!(c2.receive(&tags[0], "alice").is_err());
+    assert_eq!(
+        text(&d1.receive(&tags[0], "alice").unwrap()),
+        "without carol"
+    );
+
+    // Dave leaves: he says so, and an admin removes him.
+    let left = Payload::new(Body::Control {
+        op: ControlOp::Left,
+    })
+    .unwrap();
+    let tags = d1.encrypt(&g, &left).unwrap();
+    let Received::Message { payload, .. } = a1.receive(&tags[0], "dave").unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        payload.body,
+        Body::Control {
+            op: ControlOp::Left
+        }
+    );
+    let remove = a1.remove_accounts(&g, &["dave".into()]).unwrap();
+    settle(
+        &mut [&mut a1, &mut a2, &mut b1, &mut b2, &mut d1],
+        &g,
+        &[remove.commit],
+    );
+    assert_eq!(a1.members(&g).unwrap().len(), 4);
+    assert_same_state(&[&a1, &a2, &b1, &b2], &g);
+}
+
+#[test]
+fn the_admin_rule() {
+    let Three {
+        mut a1,
+        mut a2,
+        mut b1,
+        mut c1,
+        g,
+    } = three();
+    let mut d1 = account("dave");
+    let mut c2 = another_device(&c1);
+    // A member who is no admin cannot add or remove other accounts, or
+    // change the settings ...
+    assert!(matches!(
+        b1.add_devices(&g, &[kp(&mut d1)]),
+        Err(Error::NotAdmin(_))
+    ));
+    assert!(matches!(
+        b1.remove_accounts(&g, &["carol".into()]),
+        Err(Error::NotAdmin(_))
+    ));
+    assert!(matches!(
+        b1.set_group_title(&g, "mine"),
+        Err(Error::NotAdmin(_))
+    ));
+    assert_eq!(b1.epoch(&g).unwrap(), a1.epoch(&g).unwrap());
+    // ... but manages the devices of its own account.
+    let add = c1.add_devices(&g, &[kp(&mut c2)]).unwrap();
+    settle(&mut [&mut a1, &mut a2, &mut b1, &mut c1], &g, &[add.commit]);
+    c2.join_group(add.welcome.as_ref().unwrap()).unwrap();
+    let carol_phone = DeviceRef {
+        account: "carol".into(),
+        device_id: c2.device_id(),
+    };
+    let remove = c1.remove_devices(&g, &[carol_phone]).unwrap();
+    settle(
+        &mut [&mut a1, &mut a2, &mut b1, &mut c1],
+        &g,
+        &[remove.commit],
+    );
+    // An admin who is not the creator cannot name admins.
+    let make = a1.set_admin(&g, "bob", true).unwrap();
+    settle(
+        &mut [&mut a1, &mut a2, &mut b1, &mut c1],
+        &g,
+        &[make.commit],
+    );
+    assert!(matches!(
+        b1.set_admin(&g, "carol", true),
+        Err(Error::NotAdmin(_))
+    ));
+    let rename = b1.set_group_title(&g, "bob was here").unwrap();
+    settle(
+        &mut [&mut a1, &mut a2, &mut b1, &mut c1],
+        &g,
+        &[rename.commit],
+    );
+
+    // The creator hands the group over to Bob.
+    let hand = a1.hand_over(&g, "bob").unwrap();
+    settle(
+        &mut [&mut a1, &mut a2, &mut b1, &mut c1],
+        &g,
+        &[hand.commit],
+    );
+    let s = c1.group_settings(&g).unwrap();
+    assert_eq!(s.creator.account, "bob");
+    assert_eq!(s.admins[0].account, "alice");
+    // Bob demotes Alice and removes her: no admin entry but Bob is left.
+    let demote = b1.set_admin(&g, "alice", false).unwrap();
+    settle(
+        &mut [&mut a1, &mut a2, &mut b1, &mut c1],
+        &g,
+        &[demote.commit],
+    );
+    let remove = b1.remove_accounts(&g, &["alice".into()]).unwrap();
+    settle(
+        &mut [&mut a1, &mut a2, &mut b1, &mut c1],
+        &g,
+        &[remove.commit],
+    );
+    assert_eq!(c1.admins(&g).unwrap()[0].account, "bob");
+}
+
+#[test]
+fn a_group_without_admins_falls_back_to_its_first_member() {
+    let mut a1 = account("alice");
+    let mut b1 = account("bob");
+    let mut c1 = account("carol");
+    let created = a1
+        .create_group("Fallback", &[kp(&mut b1), kp(&mut c1)])
+        .unwrap();
+    let g = created.group_id;
+    for d in [&mut b1, &mut c1] {
+        d.join_group(&created.welcome).unwrap();
+    }
+    // Alice makes Bob an admin, Bob removes Alice the creator, and with no
+    // creator left Bob, as an admin, removes himself from the admins.
+    let make = a1.set_admin(&g, "bob", true).unwrap();
+    settle(&mut [&mut a1, &mut b1, &mut c1], &g, &[make.commit]);
+    let remove = b1.remove_accounts(&g, &["alice".into()]).unwrap();
+    settle(&mut [&mut a1, &mut b1, &mut c1], &g, &[remove.commit]);
+    let drop = b1.set_admin(&g, "bob", false).unwrap();
+    settle(&mut [&mut b1, &mut c1], &g, &[drop.commit]);
+    // Nobody named in the settings is left: the member at the lowest
+    // position acts as admin, the same one on every device.
+    let fallback = b1.admins(&g).unwrap();
+    assert_eq!(fallback, c1.admins(&g).unwrap());
+    assert_eq!(fallback.len(), 1);
+    let (admin, other) = if fallback[0].account == "bob" {
+        (&mut b1, &mut c1)
+    } else {
+        (&mut c1, &mut b1)
+    };
+    let other_name = other.account().to_owned();
+    assert!(matches!(
+        other.set_group_title(&g, "no"),
+        Err(Error::NotAdmin(_))
+    ));
+    let rename = admin.set_group_title(&g, "Fallback works").unwrap();
+    let mut devs = [admin, other];
+    settle(&mut devs, &g, &[rename.commit]);
+    assert_eq!(devs[1].group_settings(&g).unwrap().title, "Fallback works");
+    assert_ne!(devs[0].account(), other_name);
+}
+
+#[test]
+fn an_identity_change_in_a_group_is_applied_and_reported() {
+    let Three {
+        mut a1,
+        mut a2,
+        mut b1,
+        mut c1,
+        g,
+    } = three();
+    // Carol verified Bob.
+    c1.set_verified("bob", true).unwrap();
+    // Bob starts fresh: a new identity, new devices.
+    let mut fresh = account("bob");
+    let fresh_key = fresh.identity_key().unwrap();
+    // Alice, the admin, acknowledges the change, then lets Bob back in.
+    assert!(matches!(
+        a1.let_back_in(&g, "bob", &[kp(&mut fresh)]),
+        Err(Error::IdentityChanged { .. })
+    ));
+    a1.accept_identity_change("bob", fresh_key).unwrap();
+    let back = a1.let_back_in(&g, "bob", &[kp(&mut fresh)]).unwrap();
+    // Every member applies it, whatever it had pinned; Carol and Alice's
+    // second device report the change.
+    for d in [&mut a2, &mut c1, &mut b1] {
+        let r = d
+            .apply_candidates(&g, core::slice::from_ref(&back.commit))
+            .unwrap();
+        let Some((0, Accepted::Applied(applied))) = r.accepted else {
+            panic!("{} {r:?}", d.account())
+        };
+        if d.account() == "bob" {
+            assert!(applied.removed_self);
+        } else {
+            assert_eq!(applied.identity_changes.len(), 1);
+            assert_eq!(applied.identity_changes[0].presented, fresh_key);
+        }
+    }
+    a1.apply_candidates(&g, core::slice::from_ref(&back.commit))
+        .unwrap();
+    let j = fresh.join_group(back.welcome.as_ref().unwrap()).unwrap();
+    assert!(j.identity_changes.is_empty());
+    assert_same_state(&[&a1, &a2, &c1, &fresh], &g);
+
+    // Carol had verified Bob: she does not send, and does not read the new
+    // Bob, until she acknowledges.
+    assert!(matches!(
+        c1.encrypt(&g, &Payload::text("paused").unwrap()),
+        Err(Error::IdentityChanged { .. })
+    ));
+    let tags = fresh
+        .encrypt(&g, &Payload::text("new me").unwrap())
+        .unwrap();
+    assert!(matches!(
+        c1.receive(&tags[0], "bob"),
+        Err(Error::IdentityChanged { .. })
+    ));
+    // Alice's second device had not verified Bob: it keeps sending.
+    say(&mut a2, &mut [&mut a1, &mut fresh], &g, "a2 still sends");
+    c1.accept_identity_change("bob", fresh_key).unwrap();
+    assert!(c1.is_group(&g).unwrap(), "the group is kept");
+    say(
+        &mut c1,
+        &mut [&mut a1, &mut a2, &mut fresh],
+        &g,
+        "welcome back",
+    );
+}
+
+#[test]
+fn device_lists_only_move_forward_and_name_stale_devices() {
+    let Three {
+        mut a1,
+        mut a2,
+        mut b1,
+        g,
+        ..
+    } = three();
+    let a2_id = a2.device_id();
+    let v1 = a1.sign_device_list(&[a1.device_id(), a2_id]).unwrap();
+    let v2 = a1.sign_device_list(&[a1.device_id()]).unwrap();
+    // Bob sees the newest list first; the older one is refused.
+    let checked = b1.check_device_list(&v2).unwrap();
+    assert_eq!(checked.counter, 2);
+    assert_eq!(
+        checked.stale,
+        vec![(
+            g.clone(),
+            DeviceRef {
+                account: "alice".into(),
+                device_id: a2_id
+            }
+        )]
+    );
+    assert!(b1.check_device_list(&v1).is_err());
+    assert!(b1.check_device_list(&v2).is_ok());
+    // A list from another identity is an identity change.
+    let mut other = account("alice");
+    let forged = other.sign_device_list(&[other.device_id()]).unwrap();
+    assert!(matches!(
+        b1.check_device_list(&forged),
+        Err(Error::IdentityChanged { .. })
+    ));
+    // Alice's own devices remove the dropped one.
+    let remove = a1
+        .remove_devices(
+            &g,
+            &checked
+                .stale
+                .iter()
+                .map(|(_, d)| d.clone())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+    settle(
+        &mut [&mut a1, &mut b1],
+        &g,
+        core::slice::from_ref(&remove.commit),
+    );
+    a2.apply_candidates(&g, &[remove.commit]).unwrap();
+    assert!(!a2.is_active(&g).unwrap());
+}
+
+#[test]
+fn a_key_package_from_before_groups_needs_an_update() {
+    let mut a1 = account("alice");
+    let mut b1 = account("bob");
+    let old = b1.legacy_key_package_for_tests().unwrap();
+    assert!(matches!(
+        a1.create_group("Old", core::slice::from_ref(&old)),
+        Err(Error::NeedsUpdate { .. })
+    ));
+    // It still starts a DM.
+    let dm = a1.start_dm("bob", &[old]).unwrap();
+    b1.join_dm(&dm.welcome).unwrap();
+}
+
+#[test]
+fn dm_and_group_welcomes_do_not_mix() {
+    let mut a1 = account("alice");
+    let mut b1 = account("bob");
+    let mut c1 = account("carol");
+    let dm = a1.start_dm("bob", &[kp(&mut b1)]).unwrap();
+    assert!(b1.join_group(&dm.welcome).is_err());
+    b1.join_dm(&dm.welcome).unwrap();
+    let group = a1.create_group("G", &[kp(&mut c1)]).unwrap();
+    assert!(c1.join_dm(&group.welcome).is_err());
+    c1.join_group(&group.welcome).unwrap();
+    assert_eq!(a1.groups().len(), 1, "groups() lists DMs only");
+    assert_eq!(a1.conversations().unwrap().len(), 2);
+}
+
+#[test]
+fn a_device_that_fell_out_asks_back_in() {
+    let Three {
+        mut a1,
+        mut a2,
+        mut b1,
+        mut c1,
+        g,
+    } = three();
+    // Carol misses a commit and can no longer follow.
+    let missed = a2.self_update(&g).unwrap();
+    settle(&mut [&mut a1, &mut a2, &mut b1], &g, &[missed.commit]);
+    let next = b1.self_update(&g).unwrap();
+    settle(
+        &mut [&mut a1, &mut a2, &mut b1],
+        &g,
+        core::slice::from_ref(&next.commit),
+    );
+    assert!(
+        c1.apply_candidates(&g, &[next.commit])
+            .unwrap()
+            .accepted
+            .is_none()
+    );
+
+    let request = c1.rejoin_request(&g).unwrap();
+    // A forwarded request under another account is refused.
+    assert!(matches!(
+        a1.readmit(&g, &request, "mallory"),
+        Err(Error::SenderMismatch { .. })
+    ));
+    // Bob is no admin and not Carol: he cannot readmit her.
+    assert!(matches!(
+        b1.readmit(&g, &request, "carol"),
+        Err(Error::NotAdmin(_))
+    ));
+    let readmit = a1.readmit(&g, &request, "carol").unwrap();
+    settle(&mut [&mut a1, &mut a2, &mut b1], &g, &[readmit.commit]);
+    let j = c1.join_group(readmit.welcome.as_ref().unwrap()).unwrap();
+    assert!(j.rejoined);
+    assert_same_state(&[&a1, &a2, &b1, &c1], &g);
+    say(&mut c1, &mut [&mut a1, &mut a2, &mut b1], &g, "back in");
+    // The request is answered: the same Welcome is not taken twice.
+    assert!(c1.join_group(readmit.welcome.as_ref().unwrap()).is_err());
+}
+
+#[test]
+fn a_phase_1_state_opens_and_keeps_its_dm() {
+    let unhex = |s: &serde_json::Value| -> Vec<u8> {
+        let s = s.as_str().unwrap();
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    // dm.json holds a state saved by the phase 1 core, format 1.
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../../test-vectors/dm.json")).unwrap();
+    let state = unhex(&v["bob_state"]);
+    assert_eq!(state[0], 1, "a format 1 state");
+    let mut bob = Device::open(MemoryStorage::with_state(state)).unwrap();
+    let joined = bob.join_dm(&unhex(&v["steps"][0]["welcome"])).unwrap();
+    assert_eq!(bob.export_state()[0], 2, "saved as format 2");
+    // Saved again, it is format 2 and opens.
+    let again = Device::open(MemoryStorage::with_state(bob.export_state().to_vec())).unwrap();
+    assert_eq!(again.groups(), vec![(joined.group_id, "alice".to_owned())]);
+    assert!(!again.is_group(&again.groups()[0].0).unwrap());
+}
+
+#[test]
+fn a_key_package_that_expires_never_enters_a_group() {
+    let Three {
+        mut a1,
+        mut a2,
+        mut b1,
+        mut c1,
+        g,
+    } = three();
+    // Whether an expiring key package is still valid depends on each
+    // device's clock, so groups take only key packages valid at any time.
+    let mut d1 = account("dave");
+    let expiring = d1.expiring_key_package_for_tests().unwrap();
+    assert!(matches!(
+        a1.add_devices(&g, core::slice::from_ref(&expiring)),
+        Err(Error::Membership(_))
+    ));
+    // A core that adds it anyway is refused by every member alike.
+    let mut rogue = Device::open(MemoryStorage::with_state(a1.export_state().to_vec())).unwrap();
+    rogue.skip_own_checks_for_tests();
+    let bad = rogue.add_devices(&g, &[expiring]).unwrap();
+    for d in [&mut a2, &mut b1, &mut c1] {
+        let r = d
+            .apply_candidates(&g, core::slice::from_ref(&bad.commit))
+            .unwrap();
+        assert!(r.accepted.is_none(), "{}", d.account());
+    }
+    assert_same_state(&[&a1, &a2, &b1, &c1], &g);
+}
+
+#[test]
+fn only_the_answer_to_its_own_request_replaces_a_group() {
+    let Three {
+        mut a1,
+        mut a2,
+        mut b1,
+        mut c1,
+        g,
+    } = three();
+    let missed = a2.self_update(&g).unwrap();
+    settle(&mut [&mut a1, &mut a2, &mut b1], &g, &[missed.commit]);
+    // Carol asks twice; only the Welcome for the newer request counts.
+    let first = c1.rejoin_request(&g).unwrap();
+    let second = c1.rejoin_request(&g).unwrap();
+    let answer = a1.readmit(&g, &first, "carol").unwrap();
+    settle(&mut [&mut a1, &mut a2, &mut b1], &g, &[answer.commit]);
+    let before = c1.export_state().to_vec();
+    assert!(c1.join_group(answer.welcome.as_ref().unwrap()).is_err());
+    assert_eq!(c1.export_state(), before.as_slice(), "nothing changed");
+    // A replayed request is not answered twice ...
+    assert!(a1.readmit(&g, &first, "carol").is_err());
+    // ... and the newer one lets her back in.
+    let answer = a1.readmit(&g, &second, "carol").unwrap();
+    settle(&mut [&mut a1, &mut a2, &mut b1], &g, &[answer.commit]);
+    assert!(
+        c1.join_group(answer.welcome.as_ref().unwrap())
+            .unwrap()
+            .rejoined
+    );
+    assert_same_state(&[&a1, &a2, &b1, &c1], &g);
+}
+
+#[test]
+fn a_request_is_dropped_once_the_device_follows_again() {
+    let Three {
+        mut a1,
+        mut a2,
+        mut b1,
+        mut c1,
+        g,
+    } = three();
+    let request = c1.rejoin_request(&g).unwrap();
+    let update = b1.self_update(&g).unwrap();
+    settle(
+        &mut [&mut a1, &mut a2, &mut b1, &mut c1],
+        &g,
+        &[update.commit],
+    );
+    // Carol followed the commit: her request no longer stands.
+    let answer = a1.readmit(&g, &request, "carol").unwrap();
+    settle(&mut [&mut a1, &mut a2, &mut b1], &g, &[answer.commit]);
+    assert!(c1.join_group(answer.welcome.as_ref().unwrap()).is_err());
+}
+
+#[test]
+fn a_group_does_not_take_confirm_commit() {
+    let Three { mut b1, g, .. } = three();
+    b1.self_update(&g).unwrap();
+    assert!(matches!(b1.confirm_commit(&g), Err(Error::State(_))));
+}
+
+/// Storage whose saves fail while `fail` is set.
+struct Flaky {
+    inner: MemoryStorage,
+    fail: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl Storage for Flaky {
+    fn load(&self) -> Result<Option<Vec<u8>>, String> {
+        self.inner.load()
+    }
+
+    fn save(&mut self, state: &[u8]) -> Result<(), String> {
+        if self.fail.get() {
+            return Err("disk full".into());
+        }
+        self.inner.save(state)
+    }
+}
+
+#[test]
+fn a_storage_failure_does_not_skip_a_candidate() {
+    let Three {
+        mut a2,
+        mut b1,
+        c1,
+        g,
+        ..
+    } = three();
+    let fail = std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut carol = Device::open(Flaky {
+        inner: MemoryStorage::with_state(c1.export_state().to_vec()),
+        fail: fail.clone(),
+    })
+    .unwrap();
+    let first = b1.self_update(&g).unwrap();
+    let second = a2.self_update(&g).unwrap();
+    let candidates = [first.commit, second.commit];
+    fail.set(true);
+    assert!(matches!(
+        carol.apply_candidates(&g, &candidates),
+        Err(Error::Storage(_))
+    ));
+    fail.set(false);
+    let r = carol.apply_candidates(&g, &candidates).unwrap();
+    assert_eq!(r.accepted.map(|(i, _)| i), Some(0));
+    b1.apply_candidates(&g, &candidates).unwrap();
+    assert_eq!(
+        carol.epoch_authenticator(&g).unwrap(),
+        b1.epoch_authenticator(&g).unwrap()
+    );
+}

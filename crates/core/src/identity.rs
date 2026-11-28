@@ -91,6 +91,10 @@ impl AccountIdentity {
         self.key.verifying_key().to_bytes()
     }
 
+    pub(crate) fn sign_labeled(&self, label: &[u8], body: &[u8]) -> [u8; 64] {
+        sign(&self.key, label, body)
+    }
+
     /// Signs a certificate for the device that made `request`, after checking
     /// that the request is for this account and that the device holds its key.
     pub fn certify(
@@ -136,6 +140,10 @@ impl DeviceKey {
     pub fn public_key(&self) -> [u8; 32] {
         self.key.verifying_key().to_bytes()
     }
+
+    pub(crate) fn sign_labeled(&self, label: &[u8], body: &[u8]) -> [u8; 64] {
+        sign(&self.key, label, body)
+    }
 }
 
 impl Signer for DeviceKey {
@@ -148,7 +156,7 @@ impl Signer for DeviceKey {
     }
 }
 
-fn verify(public: &[u8; 32], label: &[u8], body: &[u8], signature: &[u8; 64]) -> bool {
+pub(crate) fn verify(public: &[u8; 32], label: &[u8], body: &[u8], signature: &[u8; 64]) -> bool {
     let Ok(key) = VerifyingKey::from_bytes(public) else {
         return false;
     };
@@ -238,7 +246,7 @@ impl CertificateRequest {
     }
 }
 
-fn account_from(bytes: &[u8], what: &'static str) -> Result<String> {
+pub(crate) fn account_from(bytes: &[u8], what: &'static str) -> Result<String> {
     let account =
         core::str::from_utf8(bytes).map_err(|_| malformed(what, "account is not UTF-8"))?;
     validate_account(account)?;

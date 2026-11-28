@@ -1,6 +1,6 @@
 # Fuzzing
 
-Four targets, one per parser, each calling the matching check in
+Seven targets, one per parser, each calling the matching check in
 `crates/core/src/fuzz.rs`:
 
 | Target | Input |
@@ -9,6 +9,9 @@ Four targets, one per parser, each calling the matching check in
 | `payload` | the JSON inside an MLS application message |
 | `certificate` | a device certificate or certificate request |
 | `device` | bytes given to a device in a DM as a tag value, a commit and a Welcome |
+| `group` | a signed device list, group settings or a rejoin request |
+| `handshake` | a handshake line's tag value, or any handshake object |
+| `group_device` | bytes given to a device in a group as a candidate commit, a Welcome, a rejoin request and a device list |
 
 They need nightly Rust and [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz):
 

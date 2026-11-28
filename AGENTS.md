@@ -28,11 +28,19 @@ this file adds only what is particular to this repository.
   opens, and usually a new `dm.json`.
 - Every `Device` operation is a transaction: on error it restores the last
   saved state (`Device::transact`). New operations go through it.
-- Each peer-supplied leaf passes `Device::check_leaf`; a new path that
-  accepts a leaf, a key package or a commit must call it.
+- Each peer-supplied leaf passes `Device::check_leaf` (in a group commit
+  or Welcome, `check_group_leaf`); a new path that accepts a leaf, a key
+  package or a commit must call it.
 - Name a message's sender from the credential OpenMLS verified it against
   (`ProcessedMessage::credential`), never from the leaf index in the current
   tree: indexes are reused after removals, and past epochs still decrypt.
+- Group commits have no central log: every device settles an epoch with
+  `Device::apply_candidates`, so whether a commit is accepted must depend
+  only on the group state and the commit, never on a device's pins, clock
+  or other local state, or the group forks ([docs/wire.md](docs/wire.md)
+  7.5). That is why group identity changes are reported rather than
+  refused, and why key packages are valid at any time. A new group check
+  goes into `check_group_commit`, which also vets the device's own commits.
 
 ## Delivery
 

@@ -1,7 +1,9 @@
-//! The small binary encoding used for certificates and certificate requests.
+//! The small binary encoding used for certificates, device lists, group
+//! settings and handshake objects.
 //!
-//! Integers are big-endian. `opaque8` is a one-byte length followed by that
-//! many bytes. Readers reject trailing bytes. See `docs/wire.md`.
+//! Integers are big-endian. `opaque8`, `opaque16` and `opaque24` are a
+//! length of one, two or three bytes followed by that many bytes. Readers
+//! reject trailing bytes. See `docs/wire.md`.
 
 use crate::error::{Result, malformed};
 
@@ -26,6 +28,28 @@ impl Writer {
     pub(crate) fn opaque8(&mut self, v: &[u8]) -> &mut Self {
         debug_assert!(v.len() <= u8::MAX as usize);
         self.0.push(v.len() as u8);
+        self.0.extend_from_slice(v);
+        self
+    }
+
+    pub(crate) fn u64(&mut self, v: u64) -> &mut Self {
+        self.0.extend_from_slice(&v.to_be_bytes());
+        self
+    }
+
+    /// Writes a two-byte length and the bytes. Callers check the length.
+    pub(crate) fn opaque16(&mut self, v: &[u8]) -> &mut Self {
+        debug_assert!(v.len() <= u16::MAX as usize);
+        self.0.extend_from_slice(&(v.len() as u16).to_be_bytes());
+        self.0.extend_from_slice(v);
+        self
+    }
+
+    /// Writes a three-byte length and the bytes. Callers check the length.
+    pub(crate) fn opaque24(&mut self, v: &[u8]) -> &mut Self {
+        debug_assert!(v.len() < 1 << 24);
+        self.0
+            .extend_from_slice(&(v.len() as u32).to_be_bytes()[1..]);
         self.0.extend_from_slice(v);
         self
     }
@@ -67,6 +91,20 @@ impl<'a> Reader<'a> {
     pub(crate) fn opaque8(&mut self) -> Result<&'a [u8]> {
         let n = self.u8()? as usize;
         self.take(n)
+    }
+
+    pub(crate) fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_be_bytes(self.fixed()?))
+    }
+
+    pub(crate) fn opaque16(&mut self) -> Result<&'a [u8]> {
+        let n = u16::from_be_bytes(self.fixed()?) as usize;
+        self.take(n)
+    }
+
+    pub(crate) fn opaque24(&mut self) -> Result<&'a [u8]> {
+        let [a, b, c] = self.fixed()?;
+        self.take(u32::from_be_bytes([0, a, b, c]) as usize)
     }
 
     pub(crate) fn finish(self) -> Result<()> {
@@ -132,5 +170,22 @@ mod tests {
         let mut r = Reader::new("t", &[1, 9, 0]);
         assert_eq!(r.opaque8().unwrap(), &[9]);
         assert!(r.finish().is_err());
+    }
+
+    #[test]
+    fn wide_lengths_round_trip() {
+        let long = vec![7u8; 70_000];
+        let mut w = Writer::new();
+        w.u64(0x0102_0304_0506_0708)
+            .opaque16(&[1, 2])
+            .opaque24(&long);
+        let bytes = w.finish();
+        assert_eq!(&bytes[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut r = Reader::new("t", &bytes);
+        assert_eq!(r.u64().unwrap(), 0x0102_0304_0506_0708);
+        assert_eq!(r.opaque16().unwrap(), &[1, 2]);
+        assert_eq!(r.opaque24().unwrap().len(), 70_000);
+        r.finish().unwrap();
+        assert!(Reader::new("t", &[0, 0, 5, 1]).opaque24().is_err());
     }
 }

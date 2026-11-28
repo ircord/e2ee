@@ -93,3 +93,111 @@ pub fn device(data: &[u8]) {
         );
     }
 }
+
+/// Device lists, group settings and rejoin requests on arbitrary bytes.
+pub fn group(data: &[u8]) {
+    if let Ok(list) = crate::DeviceList::from_bytes(data) {
+        assert_eq!(list.to_bytes(), data, "device list round trip");
+    }
+    if let Ok(settings) = crate::GroupSettings::from_bytes(data) {
+        assert_eq!(settings.to_bytes(), data, "settings round trip");
+    }
+    if let Ok(request) = crate::RejoinRequest::from_bytes(data) {
+        assert_eq!(request.to_bytes(), data, "rejoin request round trip");
+    }
+}
+
+/// Handshake lines and objects on arbitrary bytes.
+pub fn handshake(data: &[u8]) {
+    use crate::handshake::{Line, Object, ObjectKind};
+    if let Ok(text) = core::str::from_utf8(data)
+        && let Ok(line) = Line::parse(text)
+    {
+        assert_eq!(line.encode(), text, "an accepted line is canonical");
+    }
+    for kind in [
+        ObjectKind::DirectoryRequest,
+        ObjectKind::DirectoryReply,
+        ObjectKind::Commit,
+        ObjectKind::Welcome,
+        ObjectKind::WelcomeReceipt,
+        ObjectKind::LogRequest,
+        ObjectKind::RejoinRequest,
+        ObjectKind::Notice,
+    ] {
+        if let Ok(object) = Object::parse(kind, data) {
+            let again = object.to_bytes().expect("an accepted object encodes");
+            assert_eq!(again, data, "{kind:?} round trip");
+        }
+    }
+}
+
+struct GroupFixture {
+    /// Bob's state in a group with Alice (creator) and Carol.
+    bob: Vec<u8>,
+    group: crate::GroupIdBytes,
+    tag: String,
+    commit: Vec<u8>,
+    rejoin: Vec<u8>,
+}
+
+fn group_fixture() -> &'static GroupFixture {
+    static FIXTURE: OnceLock<GroupFixture> = OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let mut alice = Device::create_account(MemoryStorage::new(), "alice").expect("alice");
+        let mut bob = Device::create_account(MemoryStorage::new(), "bob").expect("bob");
+        let mut carol = Device::create_account(MemoryStorage::new(), "carol").expect("carol");
+        let kps = [
+            bob.key_packages(1).expect("kp").remove(0),
+            carol.key_packages(1).expect("kp").remove(0),
+        ];
+        let created = alice.create_group("fuzz", &kps).expect("group");
+        bob.join_group(&created.welcome).expect("join");
+        carol.join_group(&created.welcome).expect("join");
+        let g = created.group_id;
+        let tag = alice
+            .encrypt(&g, &Payload::text("seed").expect("payload"))
+            .expect("encrypt")
+            .remove(0);
+        let commit = carol.self_update(&g).expect("update").commit;
+        carol.discard_commit(&g).expect("discard");
+        let rejoin = carol.rejoin_request(&g).expect("rejoin");
+        GroupFixture {
+            bob: bob.export_state().to_vec(),
+            group: g,
+            tag,
+            commit,
+            rejoin,
+        }
+    })
+}
+
+/// A valid group commit and rejoin request, for seeding mutations.
+pub fn group_seeds() -> (Vec<u8>, Vec<u8>) {
+    let f = group_fixture();
+    (f.commit.clone(), f.rejoin.clone())
+}
+
+/// Feeds arbitrary bytes to a device in a group: as a candidate commit, a
+/// Welcome, a rejoin request and a device list. Nothing may panic, and a
+/// failed call must leave the device able to read the real message.
+pub fn group_device(data: &[u8]) {
+    let f = group_fixture();
+    let mut bob = Device::open(MemoryStorage::with_state(f.bob.clone())).expect("open");
+    let moved = matches!(
+        bob.apply_candidates(&f.group, &[data.to_vec()]),
+        Ok(crate::Resolution {
+            accepted: Some(_),
+            ..
+        })
+    );
+    let _ = bob.join_group(data);
+    let _ = bob.readmit(&f.group, data, "carol");
+    let _ = bob.check_device_list(data);
+    if !moved {
+        assert!(
+            matches!(bob.receive(&f.tag, "alice"), Ok(Received::Message { .. })),
+            "a rejected input changed the device"
+        );
+    }
+}

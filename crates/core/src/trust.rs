@@ -15,10 +15,34 @@ pub struct Pin {
     pub verified: bool,
 }
 
-/// The identity keys this device has pinned, by account.
+/// The newest signed device list seen for an account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListSeen {
+    pub counter: u64,
+    pub digest: [u8; 32],
+}
+
+/// The identity keys this device has pinned, by account, and the newest
+/// device list seen for each.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustStore {
     pins: BTreeMap<String, Pin>,
+    lists: BTreeMap<String, ListSeen>,
+}
+
+/// The trust store as state format 1 kept it.
+#[derive(Default, Deserialize)]
+pub(crate) struct TrustStoreV1 {
+    pins: BTreeMap<String, Pin>,
+}
+
+impl From<TrustStoreV1> for TrustStore {
+    fn from(v1: TrustStoreV1) -> Self {
+        Self {
+            pins: v1.pins,
+            lists: BTreeMap::new(),
+        }
+    }
 }
 
 /// The outcome of checking an identity key against the store.
@@ -63,9 +87,37 @@ impl TrustStore {
         });
     }
 
+    /// The newest device list seen for an account.
+    pub fn device_list(&self, account: &str) -> Option<&ListSeen> {
+        self.lists.get(account)
+    }
+
+    /// Records a device list after checking it is not older than, or
+    /// different from, one already seen with the same counter.
+    pub(crate) fn see_list(&mut self, account: &str, counter: u64, digest: [u8; 32]) -> Result<()> {
+        if let Some(seen) = self.lists.get(account) {
+            if counter < seen.counter {
+                return Err(Error::Membership(format!(
+                    "an older device list for {account}: {counter} < {}",
+                    seen.counter
+                )));
+            }
+            if counter == seen.counter && digest != seen.digest {
+                return Err(Error::Membership(format!(
+                    "two device lists for {account} with counter {counter}"
+                )));
+            }
+        }
+        self.lists
+            .insert(account.to_owned(), ListSeen { counter, digest });
+        Ok(())
+    }
+
     /// Replaces the pin after the person acknowledged that the account
-    /// started fresh. The verified mark does not carry over.
+    /// started fresh. The verified mark does not carry over, and neither
+    /// does the device list counter, which belonged to the old identity.
     pub(crate) fn replace(&mut self, account: &str, identity_key: [u8; 32]) {
+        self.lists.remove(account);
         self.pins.insert(
             account.to_owned(),
             Pin {
@@ -105,6 +157,19 @@ mod tests {
         ));
         store.pin_new("bob", [2; 32]);
         assert_eq!(store.get("bob").unwrap().identity_key, [1; 32]);
+    }
+
+    #[test]
+    fn device_lists_only_move_forward() {
+        let mut store = TrustStore::default();
+        store.see_list("bob", 2, [1; 32]).unwrap();
+        store.see_list("bob", 2, [1; 32]).unwrap();
+        assert!(store.see_list("bob", 2, [2; 32]).is_err());
+        assert!(store.see_list("bob", 1, [3; 32]).is_err());
+        store.see_list("bob", 3, [3; 32]).unwrap();
+        assert_eq!(store.device_list("bob").unwrap().counter, 3);
+        store.replace("bob", [9; 32]);
+        assert!(store.device_list("bob").is_none());
     }
 
     #[test]

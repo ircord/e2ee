@@ -38,3 +38,24 @@ path = "fuzz_targets/device.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "group"
+path = "fuzz_targets/group.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "handshake"
+path = "fuzz_targets/handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "group_device"
+path = "fuzz_targets/group_device.rs"
+test = false
+doc = false
+bench = false
