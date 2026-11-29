@@ -51,6 +51,7 @@ impl<S: Storage> Device<S> {
             groups: BTreeMap::new(),
             parts: PartBuffer::default(),
             record_counter: 0,
+            own: OwnList::new(false),
             mls: Vec::new(),
         };
         let mut device = Self::assemble(storage, state)?;
@@ -166,7 +167,7 @@ impl<S: Storage> Device<S> {
         Ok(())
     }
 
-    fn held_identity(&self) -> Result<&AccountIdentity> {
+    pub(super) fn held_identity(&self) -> Result<&AccountIdentity> {
         self.identity
             .as_ref()
             .ok_or(Error::State("this device does not hold the identity key"))

@@ -8,8 +8,11 @@ that carry key packages, commits and Welcomes over IRC (section 11).
 Version 3 puts the identity key on every approved device: the approval
 with a code (3.2.1) now hands it over, and a device can be added with a
 passkey instead of a code (section 12). No byte layout of version 2
-changes; message envelopes stay `1.m` and `1.a`. It has not been
-reviewed; the design it implements was agreed in
+changes; message envelopes stay `1.m` and `1.a`. Which devices a device
+adds, removes and signs into its own list is one algorithm, admission
+(7.4.5), which takes the server's answers as they arrived; it changes no
+byte layout either, and no rule for which commits a device accepts. It
+has not been reviewed; the design it implements was agreed in
 [ircord/issues#19](https://github.com/ircord/issues/issues/19).
 
 The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
@@ -225,11 +228,34 @@ list, checks it, and signs the next counter with its own change applied on
 top. A device that the newest list no longer names was signed out: it
 signs no list and tells the person, and a pending approval it was making
 fails.
+
+The list a device signs comes from the newest list it checked of its own
+account (steps 1 to 4 of 7.4.5, on its own directory), never from the
+server's directory alone: a signed-out device keeps a valid certificate,
+so a server that shows it again must not get it back into the list.
+
+- If the answer's list is refused (withheld, older, conflicting, of
+  another account, invalid, or under another identity key), the device
+  signs nothing.
+- With a checked list, it starts from that list, and adds itself if no
+  list it checked named it before. If one did and the newest does not, it
+  was signed out (above).
+- Without any list, the device that created the account starts one from
+  the device certificates its directory shows, each under the identity
+  key. This is the only case in which the directory is a source, and it
+  happens once per account. A device that was added to the account (3.2.1,
+  section 12) signs only itself and the devices it certified, and only once
+  every other device the directory shows is one of those or one the person
+  signed out on it; until then it waits for the creating device.
+- To that it adds the devices it certified in the last 24 hours, and from
+  it drops the devices the person signed out on it and those whose
+  certificate the directory no longer shows: the directory only ever
+  shrinks the list. If the result is the checked list, nothing is signed.
 A receiver checks the list against its pin for the account (section 4) and
-remembers the highest counter per account and a digest of that list. It MUST
-refuse a list with a lower counter, and one with the same counter but other
-contents. A device in a group that a newer list no longer names is reported
-for removal (section 7.4.5).
+remembers the highest counter per account, a digest of that list and its
+devices. It MUST refuse a list with a lower counter, and one with the same
+counter but other contents. A device in a conversation that a newer list
+no longer names is removed (7.4.5).
 
 ## 4. Trust
 
@@ -494,12 +520,13 @@ lifetime (7.4.2, 7.4.3).
 
 ### 7.2 Starting a DM
 
-The starter's client fetches a key package for each device of the peer and
-of its own account, creates a group with a random id, adds every device in
-one commit, and posts the commit, the Welcome and the group info to the
-group log. It then sends an `encryption-on` control event. The starter
-rejects key packages from a third account, two for one device, and one for
-itself, and requires at least one device of the peer.
+The starter's client claims a key package for each device of the peer and
+of its own account, and the starter adds the devices admission (7.4.5)
+lets in from both answers: it creates a group with a random id, adds them
+in one commit, and posts the commit, the Welcome and the group info to the
+group log. It then sends an `encryption-on` control event. A key package of
+a third account, a second one for one device, and one for the starter
+itself are held back, and at least one device of the peer is required.
 
 A device joining from a Welcome MUST check every leaf in the tree (4, rule
 4) and MUST refuse the group unless the leaves belong to its own account and
@@ -562,16 +589,17 @@ a group; without it, as a DM.
 
 #### 7.4.2 Creating and joining
 
-The creator's client fetches a key package for each device of the people
-it picks and of its own account, and creates a group with a random id, the
-settings extension (title, the creator, no further admins), and
-`required_capabilities` naming 0xF2EE. It adds every device in one commit,
-which it merges at once, and sends the Welcome (section 11). The creator
-MUST reject a key package whose leaf does not list 0xF2EE among its
-capabilities ("needs an update"), one with another lifetime than 7.1's,
-two for one device, one for itself, and
-leaves of one account with two identity keys, and MUST keep within 32
-accounts and 128 devices.
+The creator's client claims a key package for each device of the people
+it picks and of its own account, and the creator creates a group with a
+random id, the settings extension (title, the creator, no further admins),
+and `required_capabilities` naming 0xF2EE. It adds the devices admission
+(7.4.5) lets in from each answer in one commit, which it merges at once,
+and sends the Welcome (section 11); a person with no device let in is
+left out and reported. Admission holds back a key package whose leaf does
+not list 0xF2EE among its capabilities ("needs an update"), one with
+another lifetime than 7.1's, a second one for one device and one for the
+creator itself. The creator MUST refuse leaves of one account with two
+identity keys, and MUST keep within 32 accounts and 128 devices.
 
 A device joining from a Welcome MUST check every leaf (4, rule 4, with
 changes applied and reported), MUST refuse a group without valid settings,
@@ -623,29 +651,78 @@ not send into the group.
 An admin lets a person who started fresh back in with one commit that
 removes the old identity's devices and adds the new identity's.
 
-#### 7.4.5 Signed device lists, removals and additions
+#### 7.4.5 Admission
 
-When a newer device list (3.3) drops a device, the account's own devices
-remove it from every group. If none does, an admin's client does.
+Which devices of an account may be in a conversation is decided by one
+algorithm, admission, from what a server returned about the account: a
+key directory entry or a key package claim, as it arrived (its identity
+key, its device list, the claimed key packages, and for the device's own
+account the device certificates the directory shows). The server's label
+for a device or a key package is never read. A device MUST add a device
+of another account, or of its own, only if admission lets it in, and
+MUST NOT take a device, a list or a key package that its client chose out
+of a server's answer instead. This decides what a device builds, not
+what it accepts: whether a commit is accepted is unchanged (7.4.3, 7.5),
+so admission may use the device's pins, lists and clock.
 
-When an account's newest device list names a device that a conversation
-lacks, the account's own devices add it. If none has done so 60 seconds
-after the list was seen, the other account's devices add it in a DM, and
-an admin's client in a group (7.4.3). A client adds only a device that the
-newest list it checked names and whose key package passes the leaf check
-(4, rule 4) under the pinned identity key: the key directory alone is never
-enough. The device a key package adds is the one its leaf's certificate
-names, by account and device id; the directory's label for the package is
-the server's word. So the client compares that certificate's account and
-device id with the list, and refuses an add whose key packages include one
-of a device it did not mean to add. Otherwise a server could label a
-signed-out device's key package, or one of another account, with a listed
-device's id. The client checks the key packages it picks to start a DM or
-a group (7.2, 7.4.2), or to let a person back in, the same way. This is
-what each client does, not a rule for commits: whether such a commit is
-accepted is unchanged (7.4.3, 7.5). A device never admits itself
-(external commits, section 9): a removed or stolen device still has a
-valid certificate and could otherwise come back with a server's help.
+For an account and an answer, in this order:
+
+1. **Answered.** No answer: the list is *refused, unanswered*.
+2. **Identity.** The answer's identity key, when present, must be 32
+   bytes, and the list's identity key and the answer's must be one key.
+   Against a pin (section 4; for the device's own account, its own
+   identity key) that key must be the pin, else the list is *refused,
+   identity changed*, and the change is reported as rule 3 of section 4
+   says. Without a pin this is first contact (rule 2); keys that disagree
+   then make the list *refused, invalid*.
+3. **The list.** It must parse and verify (3.3), else *refused,
+   invalid*. It must be the list of the account asked about, else
+   *refused, other account*. Against the list recorded for the account
+   it must not have a lower counter (*refused, older*), nor the same
+   counter with other contents (*refused, conflicting*). Otherwise it is
+   *checked*: the device records its counter, digest and devices, and at
+   first contact pins the identity key.
+4. **No list.** If the device recorded a list for the account, the list
+   is *refused, withheld*. Otherwise the account *never published* one.
+   Nothing of such an account is added: the key directory alone is never
+   enough, and at first contact a server can always claim that no list
+   exists.
+5. **Key packages.** Each passes the leaf check (4, rule 4) under the
+   account's identity key. Its device is the one its own certificate
+   names, by account and device id. It is *ready* only when that
+   certificate names the account asked about and a device of the checked
+   list, once per device; for a group it must also support groups and be
+   valid at any time (7.1). Every other package is held back with its
+   reason (not listed, another account, another identity key, invalid,
+   needs an update, a second package for one device), and holds back only
+   itself. A package of the device itself is left out.
+6. **Work.** For each conversation of the device that the account is in
+   (for its own account, every one): the listed devices the conversation
+   lacks, and the members the list no longer names. The account's own
+   devices act at once. The other person in a DM, or an admin in a group
+   (7.4.3), adds a device once 60 seconds passed since the gap was first
+   seen, and removes one after 10 minutes, so that the account's own
+   devices go first; other members do neither. A conversation where the
+   account's devices are under another identity key is left to letting
+   the person back in (7.4.4).
+
+The calls that add devices (starting a DM, 7.2, or a group, 7.4.2,
+adding devices or people, and letting a person back in) run admission on
+each answer and add exactly the ready devices the conversation lacks.
+Removing what a list dropped takes no server input: it removes the
+members of the account that the list recorded in step 3 no longer names.
+A device never admits itself (external commits, section 9): a removed or
+stolen device still has a valid certificate and could otherwise come back
+with a server's help.
+
+What a server can still do: withhold a list, answer with an older one or
+another account's, or not answer at all, which holds the account's new
+devices back (the client says so) and adds, removes and signs nothing;
+present an account the device never saw with any key and devices, which
+is trust on first use as everywhere in this design, and which comparing
+security codes (4.1) answers; and hide one of an account's own devices
+from the directory, which a device holding the identity key then signs
+out of the list (3.3), a denial of service only.
 
 #### 7.4.6 Rejoining
 
@@ -750,10 +827,19 @@ same operation returned (a tag value, a commit, a Welcome). Otherwise a
 crash can bring back an older ratchet state, which reuses spent message
 keys and can fork the group.
 
-The core of version 3 writes state format 3, which adds the highest account
-record counter the device has seen (12.4). It opens a format 1 blob as it
-is, with each of its groups a DM, and a format 2 blob as it is, and writes
-format 3 the next time it saves.
+The core writes state format 4, which adds what admission (7.4.5) and the
+signing rule (3.3) need: the devices of each recorded device list, and
+for the device's own account whether a list ever named it, the devices it
+certified and when, the devices the person signed out on it, and whether
+it created the account. When each gap in a conversation was first seen
+(7.4.5, step 6) is kept in memory only. Format 3 added the highest account
+record counter the device has seen (12.4). The core opens a format 1 blob
+with each of its groups a DM, and format 2 and 3 blobs as they are; their
+recorded lists have no devices, which are filled in the first time the
+same list is checked again. A format 1 to 3 blob that holds the identity
+key is taken as the device that created the account, which it was in
+every released version, and one that recorded a list of its own account
+as named by it. It writes format 4 the next time it saves.
 
 ## 9. Not in this version
 
@@ -782,9 +868,14 @@ to a fixed device key (`handoff.json`, sealed with fresh ephemeral keys
 each time it is generated),
 a DM transcript made natively by the version 1 core that the other build
 replays from the receiving device's saved state, which is also the check
-that a format 1 state opens, and two devices' state saved by the version 2
+that a format 1 state opens, two devices' state saved by the version 2
 core (`state-v2.json`), which the other build opens, uses, and adds a
-passkey device from.
+passkey device from, two devices' state saved by the version 3 core with
+the device list they recorded (`state-v3.json`), and admission from a pin,
+the lists checked before and an answer, to the state of the account's list,
+for every reason a list is refused and for first contact
+(`admission.json`). Admission of key packages is tested, not given as
+vectors, since key packages are not deterministic.
 
 ## 11. Handshake transport
 

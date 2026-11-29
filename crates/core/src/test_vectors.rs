@@ -11,10 +11,12 @@ use serde_json::{Value, json};
 use crate::codec::hex;
 use crate::handshake::{self, ObjectKind};
 use crate::passkey::{AccountRecord, PasskeyWrap, open_identity, open_record, seal_identity};
+use crate::testing::{Directory, NOW};
 use crate::{
-    AccountIdentity, Admin, Body, CertificateRequest, Device, DeviceCertificate, DeviceId,
-    DeviceKey, DeviceList, Envelope, GroupIdBytes, GroupSettings, HandoffKey, MemoryStorage,
-    Payload, Received, RejoinRequest, SecurityCode,
+    AccountAnswer, AccountIdentity, Admin, Body, CertificateRequest, Device, DeviceCertificate,
+    DeviceId, DeviceKey, DeviceList, Envelope, GroupIdBytes, GroupSettings, HandoffKey,
+    ListRefused, ListState, ListStep, MemoryStorage, Payload, Received, RejoinRequest,
+    SecurityCode,
 };
 
 /// The vector files, by name. `run` takes one of these names.
@@ -32,6 +34,8 @@ pub const FILES: &[&str] = &[
     "passkey",
     "handoff",
     "state-v2",
+    "state-v3",
+    "admission",
 ];
 
 type R<T> = core::result::Result<T, String>;
@@ -93,6 +97,8 @@ pub fn run(name: &str, json: &str) -> R<usize> {
         "passkey" => passkey(&v),
         "handoff" => handoff(&v),
         "state-v2" => state_v2(&v),
+        "state-v3" => state_v3(&v),
+        "admission" => admission(&v),
         _ => Err(format!("unknown vector file {name}")),
     }
     .map_err(|e| format!("{name}: {e}"))?;
@@ -525,7 +531,8 @@ fn dm(v: &Value) -> R<usize> {
 
 /// Writes the vector files' contents. The direct message transcript and the
 /// hand-offs use fresh random keys each time; the rest is deterministic.
-/// `state-v2.json` was made by the version 2 core and is not written here.
+/// `state-v2.json` and `state-v3.json` were made by the version 2 and 3
+/// cores and are not written here.
 pub fn generate() -> Vec<(&'static str, String)> {
     let pretty = |v: Value| serde_json::to_string_pretty(&v).expect("JSON") + "\n";
     vec![
@@ -541,6 +548,7 @@ pub fn generate() -> Vec<(&'static str, String)> {
         ("dm", pretty(gen_dm())),
         ("passkey", pretty(gen_passkey())),
         ("handoff", pretty(gen_handoff())),
+        ("admission", pretty(gen_admission())),
     ]
 }
 
@@ -1168,10 +1176,13 @@ fn gen_files() -> Value {
 fn gen_dm() -> Value {
     let mut alice = Device::create_account(MemoryStorage::new(), "alice").expect("alice");
     let mut bob = Device::create_account(MemoryStorage::new(), "bob").expect("bob");
+    let mut dir = Directory::new();
+    dir.register(&bob);
+    dir.publish(&mut bob, NOW);
     let kps = bob.key_packages(1).expect("key package");
     let bob_state = hex(bob.export_state());
     let started = alice
-        .start_dm("bob", &kps, &[bob.device_ref()])
+        .start_dm("bob", &dir.claim("bob", kps), &None, NOW)
         .expect("start");
     let g = started.group_id.clone();
     let mut steps = vec![json!({
@@ -1408,14 +1419,16 @@ fn state_v2(v: &Value) -> R<usize> {
         alice.identity_key().ok_or("no identity key")?,
     )
     .map_err(|e| e.to_string())?;
-    let list = alice
-        .sign_device_list(&[alice.device_id(), laptop.device_id()])
+    // The list Alice checked carried over without its devices: a directory
+    // that leaves it out withholds it, and she signs nothing.
+    let mut dir = Directory::new();
+    dir.register(&alice);
+    dir.register(&laptop);
+    let step = alice
+        .next_device_list(&dir.entry("alice"), NOW)
         .map_err(|e| e.to_string())?;
-    let counter = DeviceList::from_bytes(&list)
-        .map_err(|e| e.to_string())?
-        .counter;
-    check(counter == 2, || {
-        format!("the device list counter {counter} did not carry over")
+    check(step == ListStep::Held(ListRefused::Withheld), || {
+        format!("the device list did not carry over: {step:?}")
     })?;
     let record = alice.seal_account_record("{}").map_err(|e| e.to_string())?;
     check(
@@ -1426,6 +1439,71 @@ fn state_v2(v: &Value) -> R<usize> {
         || "first record counter".into(),
     )?;
     Ok(n + 1)
+}
+
+/// Opens two devices' state that the version 3 core saved (format 3), uses
+/// both conversations, and checks that the device lists they recorded
+/// without their devices are filled in when the same list is checked again.
+fn state_v3(v: &Value) -> R<usize> {
+    let open = |k: &str| -> R<Device<MemoryStorage>> {
+        Device::open(MemoryStorage::with_state(unhex(str_field(v, k)?)?)).map_err(|e| e.to_string())
+    };
+    let (mut alice, mut bob) = (open("alice_state")?, open("bob_state")?);
+    let mut n = 0;
+    for k in ["dm", "group"] {
+        let g = GroupIdBytes::from_hex(str_field(v, k)?).map_err(|e| e.to_string())?;
+        let tags = alice
+            .encrypt(&g, &Payload::text("format 4").map_err(|e| e.to_string())?)
+            .map_err(|e| format!("{k}: {e}"))?;
+        let r = bob
+            .receive(&tags[0], "alice")
+            .map_err(|e| format!("{k}: {e}"))?;
+        check(received_text(&r).as_deref() == Some("format 4"), || {
+            format!("{k}: {r:?}")
+        })?;
+        n += 1;
+    }
+    let group = GroupIdBytes::from_hex(str_field(v, "group")?).map_err(|e| e.to_string())?;
+    let list = unhex(str_field(v, "alice_list")?)?;
+    // Bob recorded Alice's list without its devices: he removes nothing on
+    // it until he checks it again.
+    check(
+        matches!(
+            bob.remove_unlisted(&group, "alice"),
+            Err(crate::Error::State(_))
+        ),
+        || "a list without devices was acted on".into(),
+    )?;
+    let answer = AccountAnswer {
+        device_list: Some(list.clone()),
+        ..AccountAnswer::default()
+    };
+    let seen = bob
+        .admit("alice", &Some(answer), NOW)
+        .map_err(|e| e.to_string())?;
+    check(
+        matches!(seen.list, ListState::Checked { counter: 1 }) && seen.devices.len() == 2,
+        || format!("bob's view of the same list: {seen:?}"),
+    )?;
+    // Alice created the account and recorded her own list: it is current,
+    // and her laptop stays on it.
+    let own = AccountAnswer {
+        identity_key: alice.identity_key().map(|k| k.to_vec()),
+        device_list: Some(list),
+        key_packages: Vec::new(),
+        certificates: vec![
+            unhex(str_field(v, "alice_certificate")?)?,
+            unhex(str_field(v, "laptop_certificate")?)?,
+        ],
+    };
+    let step = alice
+        .next_device_list(&Some(own), NOW)
+        .map_err(|e| e.to_string())?;
+    check(step == ListStep::Current, || {
+        format!("alice's own list after the upgrade: {step:?}")
+    })?;
+    check(alice.export_state()[0] == 4, || "saved as format 4".into())?;
+    Ok(n + 2)
 }
 
 fn gen_passkey() -> Value {
@@ -1732,4 +1810,230 @@ fn gen_handoff() -> Value {
             "invalid": identity_invalid,
         },
     })
+}
+
+/// Admission vectors: from a pin and the lists checked before, what an
+/// answer's identity key and device list make of the account's list
+/// (`docs/wire.md` 7.4.5). Every reason a list is refused, first contact,
+/// and the lists that check.
+fn admission(v: &Value) -> R<usize> {
+    let mut n = 0;
+    for case in list(v, "cases")? {
+        let why = str_field(case, "why")?;
+        let account = str_field(case, "account")?;
+        let mut alice =
+            Device::create_account(MemoryStorage::new(), "alice").map_err(|e| e.to_string())?;
+        if let Some(pin) = case.get("pin").and_then(Value::as_str) {
+            alice
+                .pin_identity(account, unhex32(pin)?)
+                .map_err(|e| format!("{why}: pin: {e}"))?;
+        }
+        for before in list(case, "before")? {
+            let answer = AccountAnswer {
+                device_list: Some(unhex(before.as_str().ok_or("lists are hex")?)?),
+                ..AccountAnswer::default()
+            };
+            let a = alice
+                .admit(account, &Some(answer), NOW)
+                .map_err(|e| format!("{why}: before: {e}"))?;
+            check(matches!(a.list, ListState::Checked { .. }), || {
+                format!("{why}: a list before did not check: {:?}", a.list)
+            })?;
+        }
+        let answer = match case.get("answer") {
+            Some(Value::Null) | None => None,
+            Some(a) => {
+                let field = |k: &str| a.get(k).and_then(Value::as_str).map(unhex).transpose();
+                Some(AccountAnswer {
+                    identity_key: field("identity_key")?,
+                    device_list: field("device_list")?,
+                    ..AccountAnswer::default()
+                })
+            }
+        };
+        let got = alice
+            .admit(account, &answer, NOW)
+            .map_err(|e| format!("{why}: {e}"))?;
+        let state = match got.list {
+            ListState::Checked { counter } => format!("checked:{counter}"),
+            ListState::NeverPublished => "never-published".to_string(),
+            ListState::Refused(r) => format!("refused:{}", r.as_str()),
+        };
+        let expected = str_field(case, "list")?;
+        check(state == expected, || {
+            format!("{why}: {state} != {expected}")
+        })?;
+        let devices: Vec<String> = got.devices.iter().map(|d| d.to_hex()).collect();
+        let want: Vec<String> = list(case, "devices")?
+            .iter()
+            .map(|d| d.as_str().unwrap_or_default().to_string())
+            .collect();
+        check(devices == want, || format!("{why}: devices {devices:?}"))?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+fn gen_admission() -> Value {
+    let bob = AccountIdentity::from_seed(&[0x21; 32]);
+    let carol = AccountIdentity::from_seed(&[0x22; 32]);
+    let fresh = AccountIdentity::from_seed(&[0x23; 32]);
+    let ids =
+        |seeds: &[u8]| -> Vec<DeviceId> { seeds.iter().map(|s| DeviceId([*s; 16])).collect() };
+    let sign = |identity: &AccountIdentity, account: &str, counter: u64, seeds: &[u8]| {
+        hex(&DeviceList::sign(identity, account, counter, &ids(seeds))
+            .expect("list")
+            .to_bytes())
+    };
+    let l2 = sign(&bob, "bob", 2, &[0xb1, 0xb2]);
+    let l3 = sign(&bob, "bob", 3, &[0xb1]);
+    let l2_other = sign(&bob, "bob", 2, &[0xb1, 0xb3]);
+    let carols = sign(&carol, "carol", 5, &[0xc1]);
+    let by_fresh = sign(&fresh, "bob", 4, &[0xd1]);
+    let mut bent = unhex(&l2).expect("hex");
+    let last = bent.len() - 1;
+    bent[last] ^= 1;
+    let bob_key = hex(&bob.public_key());
+    let fresh_key = hex(&fresh.public_key());
+    let devices = |seeds: &[u8]| -> Vec<String> { ids(seeds).iter().map(|d| d.to_hex()).collect() };
+    let none: Vec<String> = Vec::new();
+    let case = |why: &str,
+                pin: Option<&str>,
+                before: &[&str],
+                answer: Value,
+                list: &str,
+                devices: &[String]| {
+        json!({
+            "why": why,
+            "account": "bob",
+            "pin": pin,
+            "before": before,
+            "answer": answer,
+            "list": list,
+            "devices": devices,
+        })
+    };
+    let cases = vec![
+        case(
+            "first contact: the list checks under the key it names, and is pinned",
+            None,
+            &[],
+            json!({"identity_key": bob_key, "device_list": l2}),
+            "checked:2",
+            &devices(&[0xb1, 0xb2]),
+        ),
+        case(
+            "first contact without an identity key in the answer",
+            None,
+            &[],
+            json!({"device_list": l2}),
+            "checked:2",
+            &devices(&[0xb1, 0xb2]),
+        ),
+        case(
+            "the list checked before, again",
+            Some(&bob_key),
+            &[&l2],
+            json!({"identity_key": bob_key, "device_list": l2}),
+            "checked:2",
+            &devices(&[0xb1, 0xb2]),
+        ),
+        case(
+            "a newer list",
+            Some(&bob_key),
+            &[&l2],
+            json!({"identity_key": bob_key, "device_list": l3}),
+            "checked:3",
+            &devices(&[0xb1]),
+        ),
+        case(
+            "the server did not answer",
+            Some(&bob_key),
+            &[&l2],
+            Value::Null,
+            "refused:unanswered",
+            &none,
+        ),
+        case(
+            "no list, and none checked before",
+            Some(&bob_key),
+            &[],
+            json!({"identity_key": bob_key}),
+            "never-published",
+            &none,
+        ),
+        case(
+            "no list, though one was checked before",
+            Some(&bob_key),
+            &[&l2],
+            json!({"identity_key": bob_key}),
+            "refused:withheld",
+            &none,
+        ),
+        case(
+            "a lower counter than the list checked",
+            Some(&bob_key),
+            &[&l3],
+            json!({"identity_key": bob_key, "device_list": l2}),
+            "refused:older",
+            &none,
+        ),
+        case(
+            "the counter of the list checked, other devices",
+            Some(&bob_key),
+            &[&l2],
+            json!({"identity_key": bob_key, "device_list": l2_other}),
+            "refused:conflicting",
+            &none,
+        ),
+        case(
+            "a valid list of another account",
+            Some(&bob_key),
+            &[],
+            json!({"identity_key": bob_key, "device_list": carols}),
+            "refused:other-account",
+            &none,
+        ),
+        case(
+            "a signature that does not verify",
+            Some(&bob_key),
+            &[],
+            json!({"identity_key": bob_key, "device_list": hex(&bent)}),
+            "refused:invalid",
+            &none,
+        ),
+        case(
+            "an identity key of 31 bytes",
+            Some(&bob_key),
+            &[],
+            json!({"identity_key": &bob_key[..62], "device_list": l2}),
+            "refused:invalid",
+            &none,
+        ),
+        case(
+            "a list signed by another identity key than the pinned one",
+            Some(&bob_key),
+            &[&l2],
+            json!({"identity_key": bob_key, "device_list": by_fresh}),
+            "refused:identity-changed",
+            &none,
+        ),
+        case(
+            "the directory presents another identity key than the pinned one",
+            Some(&bob_key),
+            &[],
+            json!({"identity_key": fresh_key, "device_list": l2}),
+            "refused:identity-changed",
+            &none,
+        ),
+        case(
+            "first contact, and the answer's keys disagree",
+            None,
+            &[],
+            json!({"identity_key": fresh_key, "device_list": l2}),
+            "refused:invalid",
+            &none,
+        ),
+    ];
+    json!({"cases": cases})
 }

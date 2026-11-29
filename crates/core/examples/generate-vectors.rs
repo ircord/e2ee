@@ -4,7 +4,8 @@
 //!
 //! Deterministic files come out identical; `dm.json` and `handoff.json` get
 //! fresh keys each run, so regenerate them only when their format changes.
-//! `state-v2.json` was saved by the version 2 core and is never written.
+//! `state-v2.json` and `state-v3.json` were saved by the version 2 and 3
+//! cores and are never written.
 
 use std::path::PathBuf;
 

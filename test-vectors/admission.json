@@ -1,0 +1,203 @@
+{
+  "cases": [
+    {
+      "account": "bob",
+      "answer": {
+        "device_list": "0103626f62884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b000000000000000202b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b296e83ac3d0d1eabc6fe06fa283c33d44ecf242fb8e8673460d2b68577e587cf3a938dc9e7a4951049b1649e614aae1e63e9ba9fa5327e34f03668c63880f0e09",
+        "identity_key": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b"
+      },
+      "before": [],
+      "devices": [
+        "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+        "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+      ],
+      "list": "checked:2",
+      "pin": null,
+      "why": "first contact: the list checks under the key it names, and is pinned"
+    },
+    {
+      "account": "bob",
+      "answer": {
+        "device_list": "0103626f62884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b000000000000000202b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b296e83ac3d0d1eabc6fe06fa283c33d44ecf242fb8e8673460d2b68577e587cf3a938dc9e7a4951049b1649e614aae1e63e9ba9fa5327e34f03668c63880f0e09"
+      },
+      "before": [],
+      "devices": [
+        "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+        "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+      ],
+      "list": "checked:2",
+      "pin": null,
+      "why": "first contact without an identity key in the answer"
+    },
+    {
+      "account": "bob",
+      "answer": {
+        "device_list": "0103626f62884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b000000000000000202b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b296e83ac3d0d1eabc6fe06fa283c33d44ecf242fb8e8673460d2b68577e587cf3a938dc9e7a4951049b1649e614aae1e63e9ba9fa5327e34f03668c63880f0e09",
+        "identity_key": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b"
+      },
+      "before": [
+        "0103626f62884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b000000000000000202b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b296e83ac3d0d1eabc6fe06fa283c33d44ecf242fb8e8673460d2b68577e587cf3a938dc9e7a4951049b1649e614aae1e63e9ba9fa5327e34f03668c63880f0e09"
+      ],
+      "devices": [
+        "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+        "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+      ],
+      "list": "checked:2",
+      "pin": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b",
+      "why": "the list checked before, again"
+    },
+    {
+      "account": "bob",
+      "answer": {
+        "device_list": "0103626f62884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b000000000000000301b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b178c1bd4df266772b8df69f7c97ab35526e3a5bcd84a3fc6a92db4b23c260b762f5f3686876f3927c6627fda5d380609f1a1a42354d2b32292c185707f3bf1909",
+        "identity_key": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b"
+      },
+      "before": [
+        "0103626f62884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b000000000000000202b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b296e83ac3d0d1eabc6fe06fa283c33d44ecf242fb8e8673460d2b68577e587cf3a938dc9e7a4951049b1649e614aae1e63e9ba9fa5327e34f03668c63880f0e09"
+      ],
+      "devices": [
+        "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"
+      ],
+      "list": "checked:3",
+      "pin": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b",
+      "why": "a newer list"
+    },
+    {
+      "account": "bob",
+      "answer": null,
+      "before": [
+        "0103626f62884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b000000000000000202b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b296e83ac3d0d1eabc6fe06fa283c33d44ecf242fb8e8673460d2b68577e587cf3a938dc9e7a4951049b1649e614aae1e63e9ba9fa5327e34f03668c63880f0e09"
+      ],
+      "devices": [],
+      "list": "refused:unanswered",
+      "pin": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b",
+      "why": "the server did not answer"
+    },
+    {
+      "account": "bob",
+      "answer": {
+        "identity_key": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b"
+      },
+      "before": [],
+      "devices": [],
+      "list": "never-published",
+      "pin": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b",
+      "why": "no list, and none checked before"
+    },
+    {
+      "account": "bob",
+      "answer": {
+        "identity_key": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b"
+      },
+      "before": [
+        "0103626f62884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b000000000000000202b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b296e83ac3d0d1eabc6fe06fa283c33d44ecf242fb8e8673460d2b68577e587cf3a938dc9e7a4951049b1649e614aae1e63e9ba9fa5327e34f03668c63880f0e09"
+      ],
+      "devices": [],
+      "list": "refused:withheld",
+      "pin": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b",
+      "why": "no list, though one was checked before"
+    },
+    {
+      "account": "bob",
+      "answer": {
+        "device_list": "0103626f62884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b000000000000000202b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b296e83ac3d0d1eabc6fe06fa283c33d44ecf242fb8e8673460d2b68577e587cf3a938dc9e7a4951049b1649e614aae1e63e9ba9fa5327e34f03668c63880f0e09",
+        "identity_key": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b"
+      },
+      "before": [
+        "0103626f62884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b000000000000000301b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b178c1bd4df266772b8df69f7c97ab35526e3a5bcd84a3fc6a92db4b23c260b762f5f3686876f3927c6627fda5d380609f1a1a42354d2b32292c185707f3bf1909"
+      ],
+      "devices": [],
+      "list": "refused:older",
+      "pin": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b",
+      "why": "a lower counter than the list checked"
+    },
+    {
+      "account": "bob",
+      "answer": {
+        "device_list": "0103626f62884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b000000000000000202b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b325ed67515f0502c64ecad6c67b06d528bac2d3a9c93ff4046ed75e597f52a6c15908a69f3f28dee3c244d973b084b9fe22d236be9c2ec949c5ae874fec949a04",
+        "identity_key": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b"
+      },
+      "before": [
+        "0103626f62884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b000000000000000202b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b296e83ac3d0d1eabc6fe06fa283c33d44ecf242fb8e8673460d2b68577e587cf3a938dc9e7a4951049b1649e614aae1e63e9ba9fa5327e34f03668c63880f0e09"
+      ],
+      "devices": [],
+      "list": "refused:conflicting",
+      "pin": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b",
+      "why": "the counter of the list checked, other devices"
+    },
+    {
+      "account": "bob",
+      "answer": {
+        "device_list": "01056361726f6ca09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0000000000000000501c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c173c5ffc91f33c78bfbe3d26ba9b797f6ddf8ec2b338a6de736870c7dc61fe3179614888e555b834e54f006203c318749e19b8e35d6b6acb58db1f83b07c58c06",
+        "identity_key": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b"
+      },
+      "before": [],
+      "devices": [],
+      "list": "refused:other-account",
+      "pin": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b",
+      "why": "a valid list of another account"
+    },
+    {
+      "account": "bob",
+      "answer": {
+        "device_list": "0103626f62884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b000000000000000202b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b296e83ac3d0d1eabc6fe06fa283c33d44ecf242fb8e8673460d2b68577e587cf3a938dc9e7a4951049b1649e614aae1e63e9ba9fa5327e34f03668c63880f0e08",
+        "identity_key": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b"
+      },
+      "before": [],
+      "devices": [],
+      "list": "refused:invalid",
+      "pin": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b",
+      "why": "a signature that does not verify"
+    },
+    {
+      "account": "bob",
+      "answer": {
+        "device_list": "0103626f62884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b000000000000000202b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b296e83ac3d0d1eabc6fe06fa283c33d44ecf242fb8e8673460d2b68577e587cf3a938dc9e7a4951049b1649e614aae1e63e9ba9fa5327e34f03668c63880f0e09",
+        "identity_key": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d"
+      },
+      "before": [],
+      "devices": [],
+      "list": "refused:invalid",
+      "pin": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b",
+      "why": "an identity key of 31 bytes"
+    },
+    {
+      "account": "bob",
+      "answer": {
+        "device_list": "0103626f6274f85cda34d1c27c4621484731e91579c3d9c6cfc0d94b281aa11e9162058aa9000000000000000401d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1741123d8c75b5652081595d81ef7097c60f40c565852ffda528a82668f2ea9f21913620f0c3c8927c43a2587d55291bdd1c8cddffedf0c7068eece92b1d5df01",
+        "identity_key": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b"
+      },
+      "before": [
+        "0103626f62884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b000000000000000202b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b296e83ac3d0d1eabc6fe06fa283c33d44ecf242fb8e8673460d2b68577e587cf3a938dc9e7a4951049b1649e614aae1e63e9ba9fa5327e34f03668c63880f0e09"
+      ],
+      "devices": [],
+      "list": "refused:identity-changed",
+      "pin": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b",
+      "why": "a list signed by another identity key than the pinned one"
+    },
+    {
+      "account": "bob",
+      "answer": {
+        "device_list": "0103626f62884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b000000000000000202b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b296e83ac3d0d1eabc6fe06fa283c33d44ecf242fb8e8673460d2b68577e587cf3a938dc9e7a4951049b1649e614aae1e63e9ba9fa5327e34f03668c63880f0e09",
+        "identity_key": "74f85cda34d1c27c4621484731e91579c3d9c6cfc0d94b281aa11e9162058aa9"
+      },
+      "before": [],
+      "devices": [],
+      "list": "refused:identity-changed",
+      "pin": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b",
+      "why": "the directory presents another identity key than the pinned one"
+    },
+    {
+      "account": "bob",
+      "answer": {
+        "device_list": "0103626f62884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b000000000000000202b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b296e83ac3d0d1eabc6fe06fa283c33d44ecf242fb8e8673460d2b68577e587cf3a938dc9e7a4951049b1649e614aae1e63e9ba9fa5327e34f03668c63880f0e09",
+        "identity_key": "74f85cda34d1c27c4621484731e91579c3d9c6cfc0d94b281aa11e9162058aa9"
+      },
+      "before": [],
+      "devices": [],
+      "list": "refused:invalid",
+      "pin": null,
+      "why": "first contact, and the answer's keys disagree"
+    }
+  ]
+}

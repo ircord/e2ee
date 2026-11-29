@@ -3,6 +3,7 @@
 #![cfg(target_arch = "wasm32")]
 
 use ircord_e2ee::test_vectors::{FILES, run};
+use ircord_e2ee::testing::{Directory, NOW};
 use ircord_e2ee::{Body, Device, MemoryStorage, Payload, Received};
 use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -25,7 +26,9 @@ const ALL: &[(&str, &str)] = vectors![
     "dm",
     "passkey",
     "handoff",
-    "state-v2"
+    "state-v2",
+    "state-v3",
+    "admission"
 ];
 
 #[wasm_bindgen_test]
@@ -54,8 +57,13 @@ fn text(r: Received) -> String {
 fn dm_round_trip_with_a_key_update_inside_wasm() {
     let mut alice = Device::create_account(MemoryStorage::new(), "alice").unwrap();
     let mut bob = Device::create_account(MemoryStorage::new(), "bob").unwrap();
+    let mut dir = Directory::new();
+    dir.register(&bob);
+    dir.publish(&mut bob, NOW);
     let kps = bob.key_packages(1).unwrap();
-    let started = alice.start_dm("bob", &kps, &[bob.device_ref()]).unwrap();
+    let started = alice
+        .start_dm("bob", &dir.claim("bob", kps), &None, NOW)
+        .unwrap();
     let g = started.group_id;
     bob.join_dm(&started.welcome).unwrap();
     let tags = alice.encrypt(&g, &Payload::text("hi").unwrap()).unwrap();
@@ -84,13 +92,22 @@ fn group_candidates_settle_alike_inside_wasm() {
     let mut alice = Device::create_account(MemoryStorage::new(), "alice").unwrap();
     let mut bob = Device::create_account(MemoryStorage::new(), "bob").unwrap();
     let mut carol = Device::create_account(MemoryStorage::new(), "carol").unwrap();
-    let kps = [
-        bob.key_packages(1).unwrap().remove(0),
-        carol.key_packages(1).unwrap().remove(0),
+    let mut dir = Directory::new();
+    for d in [&mut bob, &mut carol] {
+        dir.register(d);
+        dir.publish(d, NOW);
+    }
+    let people = [
+        (
+            "bob".to_string(),
+            dir.claim("bob", bob.key_packages(1).unwrap()),
+        ),
+        (
+            "carol".to_string(),
+            dir.claim("carol", carol.key_packages(1).unwrap()),
+        ),
     ];
-    let created = alice
-        .create_group("wasm", &kps, &[bob.device_ref(), carol.device_ref()])
-        .unwrap();
+    let created = alice.create_group("wasm", &people, &None, NOW).unwrap();
     let g = created.group_id;
     bob.join_group(&created.welcome).unwrap();
     carol.join_group(&created.welcome).unwrap();

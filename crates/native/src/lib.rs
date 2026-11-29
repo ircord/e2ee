@@ -90,9 +90,21 @@ mod tests {
         let path = dir.join("device.state");
         let mut alice = Device::create_account(MemoryStorage::new(), "alice").unwrap();
         let mut bob = Device::create_account(FileStorage::new(&path), "bob").unwrap();
-        let started = alice
-            .start_dm("bob", &bob.key_packages(1).unwrap(), &[bob.device_ref()])
-            .unwrap();
+        let own = AccountAnswer {
+            identity_key: bob.identity_key().map(|k| k.to_vec()),
+            certificates: vec![bob.certificate().unwrap().to_bytes()],
+            ..AccountAnswer::default()
+        };
+        let ListStep::Publish { list, .. } = bob.next_device_list(&Some(own), 1).unwrap() else {
+            panic!("bob signs his first list")
+        };
+        let claim = AccountAnswer {
+            identity_key: bob.identity_key().map(|k| k.to_vec()),
+            device_list: Some(list),
+            key_packages: bob.key_packages(1).unwrap(),
+            ..AccountAnswer::default()
+        };
+        let started = alice.start_dm("bob", &Some(claim), &None, 1).unwrap();
         bob.join_dm(&started.welcome).unwrap();
         drop(bob);
         #[cfg(unix)]

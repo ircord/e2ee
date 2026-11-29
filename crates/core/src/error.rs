@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+use crate::device::Admission;
+
 /// Everything that can go wrong in the core.
 ///
 /// Errors that a client must show to the person (an identity change, a sender
@@ -53,6 +55,12 @@ pub enum Error {
     #[error("a device of {account} needs an update to join encrypted groups")]
     NeedsUpdate { account: String, device_id: String },
 
+    /// No device of the accounts a call needs may be added now. Each
+    /// admission says why: the account's list did not check, or each of its
+    /// devices was held back (`Device::admit`).
+    #[error("no device of {} may be added now", accounts(.0))]
+    NotAdmitted(Vec<Admission>),
+
     /// The committer of a group change is not allowed to make it: only
     /// admins add and remove other accounts and change the group's settings.
     #[error("not allowed in this group: {0}")]
@@ -84,6 +92,14 @@ pub enum Error {
     /// The platform's random number generator failed.
     #[error("random number generator failed")]
     Random,
+}
+
+fn accounts(admissions: &[Admission]) -> String {
+    admissions
+        .iter()
+        .map(|a| a.account.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub type Result<T, E = Error> = core::result::Result<T, E>;
