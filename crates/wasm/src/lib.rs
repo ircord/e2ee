@@ -1130,6 +1130,24 @@ impl E2eeDevice {
         .done())
     }
 
+    /// The newest list of this account this device checked, as it
+    /// arrived: the `deviceList` an approver puts in the code handover and
+    /// a device that holds the identity key puts in the account record.
+    #[wasm_bindgen(getter, js_name = ownDeviceList)]
+    pub fn own_device_list(&self) -> Option<Vec<u8>> {
+        self.inner.own_device_list().map(<[u8]>::to_vec)
+    }
+
+    /// Records the list an approver handed over, or the account record
+    /// carried, verified under this account's identity key. Call it after
+    /// the certificate and before the first `nextDeviceList` or `admit` of
+    /// this account; until then a list that leaves this device out is
+    /// refused as `unanchored`.
+    #[wasm_bindgen(js_name = anchorDeviceList)]
+    pub fn anchor_device_list(&mut self, list: &[u8]) -> Result<(), JsValue> {
+        self.inner.anchor_device_list(list).map_err(to_js)
+    }
+
     /// The person signed out a device of this account here (hex id): the
     /// lists this device signs leave it out.
     #[wasm_bindgen(js_name = signOut)]

@@ -1485,6 +1485,18 @@ fn state_v3(v: &Value) -> R<usize> {
         matches!(seen.list, ListState::Checked { counter: 1 }) && seen.devices.len() == 2,
         || format!("bob's view of the same list: {seen:?}"),
     )?;
+    // The record now has the devices, and removing acts on them.
+    let recorded = bob.trust().device_list("alice").map(|l| l.devices.len());
+    check(recorded == Some(2), || {
+        format!("the recorded list was not filled in: {recorded:?}")
+    })?;
+    check(
+        matches!(
+            bob.remove_unlisted(&group, "alice"),
+            Err(crate::Error::Membership(_))
+        ),
+        || "removing did not read the filled-in list".into(),
+    )?;
     // Alice created the account and recorded her own list: it is current,
     // and her laptop stays on it.
     let own = AccountAnswer {
@@ -1871,6 +1883,58 @@ fn admission(v: &Value) -> R<usize> {
         check(devices == want, || format!("{why}: devices {devices:?}"))?;
         n += 1;
     }
+    Ok(n + own_lists(v)?)
+}
+
+/// The own-list cases: a device added to the account with a passkey, with
+/// or without the list its approver handed over (the anchor), and what it
+/// makes of the list its directory shows (`docs/wire.md` 3.3).
+fn own_lists(v: &Value) -> R<usize> {
+    let own = v.get("own").ok_or("missing own")?;
+    let wrap = unhex(str_field(own, "wrap")?)?;
+    let prf = unhex(str_field(own, "prf")?)?;
+    let identity_key = unhex32(str_field(own, "identity_key")?)?;
+    let mut n = 0;
+    for case in list(own, "cases")? {
+        let why = str_field(case, "why")?;
+        let mut device =
+            Device::create_from_passkey(MemoryStorage::new(), "alice", &wrap, &prf, identity_key)
+                .map_err(|e| format!("{why}: {e}"))?;
+        if let Some(anchor) = case.get("anchor").and_then(Value::as_str) {
+            let anchored = device.anchor_device_list(&unhex(anchor)?).is_ok();
+            let refused = case.get("anchor_refused").and_then(Value::as_bool) == Some(true);
+            check(anchored != refused, || {
+                format!(
+                    "{why}: anchoring {}",
+                    if anchored { "took" } else { "refused" }
+                )
+            })?;
+        }
+        let certificate = device.certificate().ok_or("no certificate")?.to_bytes();
+        let answer = AccountAnswer {
+            identity_key: Some(identity_key.to_vec()),
+            device_list: case
+                .get("device_list")
+                .and_then(Value::as_str)
+                .map(unhex)
+                .transpose()?,
+            key_packages: Vec::new(),
+            certificates: vec![certificate],
+        };
+        let step = match device
+            .next_device_list(&Some(answer), NOW)
+            .map_err(|e| format!("{why}: {e}"))?
+        {
+            ListStep::Publish { counter, .. } => format!("publish:{counter}"),
+            ListStep::Current => "current".into(),
+            ListStep::SignedOut => "signed-out".into(),
+            ListStep::Held(r) => format!("held:{}", r.as_str()),
+            ListStep::NotYet => "not-yet".into(),
+        };
+        let expected = str_field(case, "step")?;
+        check(step == expected, || format!("{why}: {step} != {expected}"))?;
+        n += 1;
+    }
     Ok(n)
 }
 
@@ -2035,5 +2099,101 @@ fn gen_admission() -> Value {
             &none,
         ),
     ];
-    json!({"cases": cases})
+    json!({"cases": cases, "own": gen_own_lists()})
+}
+
+fn gen_own_lists() -> Value {
+    let alice = AccountIdentity::from_seed(&[0x31; 32]);
+    let other = AccountIdentity::from_seed(&[0x32; 32]);
+    let bob = AccountIdentity::from_seed(&[0x33; 32]);
+    let prf = [0x34; 32];
+    let wrap = PasskeyWrap::seal_raw(
+        "alice",
+        alice.public_key(),
+        &alice.seed(),
+        b"credential",
+        &prf,
+        [0x35; 32],
+        [0x36; 12],
+    )
+    .expect("wrap")
+    .to_bytes();
+    let ids =
+        |seeds: &[u8]| -> Vec<DeviceId> { seeds.iter().map(|s| DeviceId([*s; 16])).collect() };
+    let sign = |identity: &AccountIdentity, account: &str, counter: u64, seeds: &[u8]| {
+        hex(&DeviceList::sign(identity, account, counter, &ids(seeds))
+            .expect("list")
+            .to_bytes())
+    };
+    // List 2 still names the device that list 3 signed out.
+    let l2 = sign(&alice, "alice", 2, &[0xa1, 0xa2]);
+    let l3 = sign(&alice, "alice", 3, &[0xa1]);
+    let bobs = sign(&bob, "bob", 3, &[0xb1]);
+    let by_other = sign(&other, "alice", 3, &[0xa1]);
+    let case = |why: &str, anchor: Option<&str>, refused: bool, list: Option<&str>, step: &str| {
+        json!({
+            "why": why,
+            "anchor": anchor,
+            "anchor_refused": refused,
+            "device_list": list,
+            "step": step,
+        })
+    };
+    let cases = vec![
+        case(
+            "anchored at list 3, shown the replayed list 2",
+            Some(&l3),
+            false,
+            Some(&l2),
+            "held:older",
+        ),
+        case(
+            "anchored at list 3, shown list 3: it adds itself",
+            Some(&l3),
+            false,
+            Some(&l3),
+            "publish:4",
+        ),
+        case(
+            "anchored at list 2, shown the newer list 3",
+            Some(&l2),
+            false,
+            Some(&l3),
+            "publish:4",
+        ),
+        case(
+            "no anchor, shown a list that leaves it out",
+            None,
+            false,
+            Some(&l2),
+            "held:unanchored",
+        ),
+        case(
+            "an anchor of another account is refused",
+            Some(&bobs),
+            true,
+            Some(&l2),
+            "held:unanchored",
+        ),
+        case(
+            "an anchor under another identity key is refused",
+            Some(&by_other),
+            true,
+            Some(&l3),
+            "held:unanchored",
+        ),
+        case(
+            "no anchor and no list: it signs only itself",
+            None,
+            false,
+            None,
+            "publish:1",
+        ),
+    ];
+    json!({
+        "wrap": hex(&wrap),
+        "prf": hex(&prf),
+        "identity_key": hex(&alice.public_key()),
+        "cases": cases,
+    })
 }

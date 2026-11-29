@@ -795,6 +795,11 @@ fn a_phase_1_state_opens_and_keeps_its_dm() {
     let state = unhex(&v["bob_state"]);
     assert_eq!(state[0], 1, "a format 1 state");
     let mut bob = Device::open(MemoryStorage::with_state(state)).unwrap();
+    assert_eq!(
+        bob.trust().get("bob").map(|p| p.identity_key),
+        bob.identity_key(),
+        "the format 1 pin is kept"
+    );
     let joined = bob.join_dm(&unhex(&v["steps"][0]["welcome"])).unwrap();
     assert_eq!(bob.export_state()[0], 4, "saved as format 4");
     // Saved again, it is format 4 and opens.

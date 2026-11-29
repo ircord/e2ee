@@ -40,16 +40,22 @@ fn text(p: &Received) -> &str {
     }
 }
 
+/// A device added with the passkey `first` turned on. It starts from the
+/// list `first` checked, as the account record carries it.
 fn from_passkey(first: &Dev) -> Dev {
     let wrap = first.seal_passkey_wrap(CREDENTIAL, &PRF).unwrap();
-    Device::create_from_passkey(
+    let mut d = Device::create_from_passkey(
         MemoryStorage::new(),
         first.account(),
         &wrap,
         &PRF,
         first.identity_key().unwrap(),
     )
-    .unwrap()
+    .unwrap();
+    if let Some(list) = first.own_device_list() {
+        d.anchor_device_list(list).unwrap();
+    }
+    d
 }
 
 fn passkey_error<T>(r: Result<T>) -> Error {

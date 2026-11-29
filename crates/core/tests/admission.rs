@@ -388,6 +388,9 @@ fn a_device_the_newest_list_dropped_signs_nothing() {
         alice.identity_key().unwrap(),
     )
     .unwrap();
+    laptop
+        .anchor_device_list(alice.own_device_list().unwrap())
+        .unwrap();
     dir.register(&laptop);
     dir.publish(&mut laptop, NOW);
     alice.next_device_list(&dir.entry("alice"), NOW).unwrap();
@@ -464,11 +467,206 @@ fn an_identity_change_is_reported_with_both_keys() {
 }
 
 #[test]
-fn a_list_recorded_by_an_older_format_is_filled_in_when_checked_again() {
+fn format_4_keeps_the_devices_of_each_checked_list() {
     let World { alice, .. } = world();
-    // Format 4 keeps the devices of each checked list.
     let saved = alice.export_state().to_vec();
     assert_eq!(saved[0], 4);
     let alice = Device::open(MemoryStorage::with_state(saved)).unwrap();
     assert_eq!(alice.trust().device_list("bob").unwrap().devices.len(), 2);
+}
+
+/// Alice approved a device and later signed it out (her list 3 drops it).
+/// A device she adds afterwards with a passkey is shown list 2, which still
+/// names the signed-out device, next to that device's certificate.
+fn replay() -> (Directory, Dev, Dev, Fetched, Vec<u8>) {
+    let mut dir = Directory::new();
+    let mut alice = account(&mut dir, "alice");
+    let stolen = further(&mut dir, &mut alice);
+    let older = dir.entry("alice");
+    alice.sign_out(stolen.device_id()).unwrap();
+    dir.delete("alice", stolen.device_id());
+    let ListStep::Publish { counter, .. } = dir.publish(&mut alice, NOW) else {
+        panic!()
+    };
+    assert_eq!(counter, 3);
+    let wrap = alice.seal_passkey_wrap(b"credential", &[1; 32]).unwrap();
+    let laptop = Device::create_from_passkey(
+        MemoryStorage::new(),
+        "alice",
+        &wrap,
+        &[1; 32],
+        alice.identity_key().unwrap(),
+    )
+    .unwrap();
+    let mut shown = older.unwrap();
+    shown
+        .certificates
+        .push(laptop.certificate().unwrap().to_bytes());
+    let anchor = alice.own_device_list().unwrap().to_vec();
+    (dir, laptop, stolen, Some(shown), anchor)
+}
+
+/// The review's reproduction: before the anchor, the laptop signed list 2
+/// with itself at counter 3, and so got the signed-out device back into
+/// Alice's list and, through its own-account work, into her conversations.
+#[test]
+fn a_replayed_older_own_list_does_not_relist_a_signed_out_device() {
+    let (_, mut laptop, stolen, replayed, anchor) = replay();
+    // The account record carried Alice's newest list; the laptop starts
+    // from it, and the replay is older.
+    laptop.anchor_device_list(&anchor).unwrap();
+    assert_eq!(
+        laptop.next_device_list(&replayed, NOW).unwrap(),
+        ListStep::Held(ListRefused::Older)
+    );
+    let own = laptop.admit("alice", &replayed, NOW).unwrap();
+    assert_eq!(own.list, ListState::Refused(ListRefused::Older));
+    assert!(own.work.is_empty());
+    assert!(!own.devices.contains(&stolen.device_id()));
+}
+
+/// Without an anchor, an added device takes no own list that leaves it out,
+/// so a client that forgets to anchor is not open to the replay either.
+#[test]
+fn an_added_device_without_an_anchor_takes_only_a_list_that_names_it() {
+    let (mut dir, mut laptop, _stolen, replayed, anchor) = replay();
+    assert_eq!(
+        laptop.next_device_list(&replayed, NOW).unwrap(),
+        ListStep::Held(ListRefused::Unanchored)
+    );
+    assert_eq!(
+        laptop.admit("alice", &replayed, NOW).unwrap().list,
+        ListState::Refused(ListRefused::Unanchored)
+    );
+    // A list that names the laptop was signed after it existed: it is taken.
+    laptop.anchor_device_list(&anchor).unwrap();
+    dir.register(&laptop);
+    let ListStep::Publish { list, counter } = dir.publish(&mut laptop, NOW) else {
+        panic!()
+    };
+    assert_eq!(counter, 4);
+    let signed = DeviceList::from_bytes(&list).unwrap();
+    assert!(signed.devices.contains(&laptop.device_id()));
+    let mut fresh = Device::create_device(MemoryStorage::new(), "alice").unwrap();
+    let cert = laptop
+        .certify_device(&fresh.certificate_request().unwrap().to_bytes(), NOW)
+        .unwrap();
+    fresh.install_certificate(&cert.to_bytes()).unwrap();
+    dir.register(&fresh);
+    dir.publish(&mut laptop, NOW);
+    let named = fresh.admit("alice", &dir.entry("alice"), NOW).unwrap();
+    assert!(matches!(named.list, ListState::Checked { counter: 5 }));
+}
+
+#[test]
+fn an_anchor_must_be_this_accounts_list_under_its_key() {
+    let (_, mut laptop, _, _, anchor) = replay();
+    let mut dir = Directory::new();
+    account(&mut dir, "bob");
+    assert!(matches!(
+        laptop.anchor_device_list(&dir.list("bob").unwrap()),
+        Err(Error::Membership(_))
+    ));
+    let mut elsewhere = Directory::new();
+    account(&mut elsewhere, "alice");
+    assert!(matches!(
+        laptop.anchor_device_list(&elsewhere.list("alice").unwrap()),
+        Err(Error::IdentityChanged { .. })
+    ));
+    assert!(laptop.anchor_device_list(b"not a list").is_err());
+    laptop.anchor_device_list(&anchor).unwrap();
+    // The same list again is fine; an older one changes nothing.
+    laptop.anchor_device_list(&anchor).unwrap();
+    assert_eq!(laptop.own_device_list(), Some(&anchor[..]));
+}
+
+/// A code approval hands the approver's list over with the certificate.
+#[test]
+fn a_code_approved_device_starts_from_its_approvers_list() {
+    let (_, _, _, replayed, _) = replay();
+    let mut dir = Directory::new();
+    let mut alice = account(&mut dir, "alice");
+    let mut phone = Device::create_device(MemoryStorage::new(), "alice").unwrap();
+    let request = phone.certificate_request().unwrap().to_bytes();
+    let cert = alice.certify_device(&request, NOW).unwrap();
+    let sealed = alice.seal_identity_for(&request).unwrap();
+    phone.install_certificate(&cert.to_bytes()).unwrap();
+    phone.install_identity(&sealed).unwrap();
+    phone
+        .anchor_device_list(alice.own_device_list().unwrap())
+        .unwrap();
+    assert_eq!(
+        phone.trust().device_list("alice").unwrap().counter,
+        1,
+        "the approver's list is recorded as checked"
+    );
+    // An answer under another identity of the account is refused.
+    assert!(matches!(
+        phone.admit("alice", &replayed, NOW),
+        Ok(Admission {
+            list: ListState::Refused(_),
+            ..
+        })
+    ));
+}
+
+/// A device that created the account reads its directory once: until it
+/// sees its first list back, it signs the same devices again, not whatever
+/// the directory shows by then.
+#[test]
+fn the_creating_device_reads_its_directory_once() {
+    let mut dir = Directory::new();
+    let mut alice = Device::create_account(MemoryStorage::new(), "alice").unwrap();
+    dir.register(&alice);
+    let ListStep::Publish { list: first, .. } =
+        alice.next_device_list(&dir.entry("alice"), NOW).unwrap()
+    else {
+        panic!()
+    };
+    // The upload is lost; the directory now shows another valid device.
+    let wrap = alice.seal_passkey_wrap(b"credential", &[1; 32]).unwrap();
+    let mut laptop = Device::create_from_passkey(
+        MemoryStorage::new(),
+        "alice",
+        &wrap,
+        &[1; 32],
+        alice.identity_key().unwrap(),
+    )
+    .unwrap();
+    let mut ghost = Device::create_device(MemoryStorage::new(), "alice").unwrap();
+    let cert = laptop
+        .certify_device(&ghost.certificate_request().unwrap().to_bytes(), NOW)
+        .unwrap();
+    ghost.install_certificate(&cert.to_bytes()).unwrap();
+    dir.register(&ghost);
+    let ListStep::Publish { list: again, .. } =
+        alice.next_device_list(&dir.entry("alice"), NOW).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(again, first);
+    assert_eq!(
+        DeviceList::from_bytes(&again).unwrap().devices,
+        vec![alice.device_id()]
+    );
+}
+
+/// The person signs a device out here, and the server ignores the delete
+/// and keeps showing it: the next list leaves it out all the same.
+#[test]
+fn a_device_signed_out_here_leaves_the_list_though_the_server_shows_it() {
+    let World {
+        mut dir,
+        mut bob,
+        bob2,
+        ..
+    } = world();
+    bob.sign_out(bob2.device_id()).unwrap();
+    let ListStep::Publish { list, .. } = dir.publish(&mut bob, NOW) else {
+        panic!()
+    };
+    assert_eq!(
+        DeviceList::from_bytes(&list).unwrap().devices,
+        vec![bob.device_id()]
+    );
 }

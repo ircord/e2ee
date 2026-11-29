@@ -152,7 +152,8 @@ padding, as the backend's JSON carries them:
  "identity": "<IdentityHandover>",
  "verified": [{"account": "bob", "identityKey": "<identity key>"}],
  "conversations": [{"conversationId": "…", "groupId": "<32 hex digits>",
-                    "peer": "bob", "on": true, "by": "alice", "at": 1795841882000}]}
+                    "peer": "bob", "on": true, "by": "alice", "at": 1795841882000}],
+ "deviceList": "<DeviceList>"}
 ```
 
 | Field | |
@@ -161,6 +162,7 @@ padding, as the backend's JSON carries them:
 | `identity` | The account's identity key, sealed to the new device (below), from version 3. Every approved device holds it, so any of them can approve another, sign the device list and turn on a passkey (section 12). Approvers of version 2 leave it out |
 | `verified` | The accounts whose identity the person verified (4.1), with the key verified |
 | `conversations` | The account's encrypted conversations: the client's own id for the conversation, its group id as text (7.6) or empty when it has no group now, the other account, whether encryption is on, and who turned it on or off and when (milliseconds since 1970), both optional |
+| `deviceList` | The newest list of the account (3.3) that the approving device checked, as it arrived, from this version on; left out when it has none. The new device records it as checked before it reads its own list from the server, verified under the identity key of its certificate: the anchor of 3.3 |
 
 Unknown fields are ignored.
 
@@ -243,10 +245,24 @@ so a server that shows it again must not get it back into the list.
 - Without any list, the device that created the account starts one from
   the device certificates its directory shows, each under the identity
   key. This is the only case in which the directory is a source, and it
-  happens once per account. A device that was added to the account (3.2.1,
+  happens once per account: until the device sees its first list back, it
+  signs the same devices again. A device that was added to the account (3.2.1,
   section 12) signs only itself and the devices it certified, and only once
   every other device the directory shows is one of those or one the person
   signed out on it; until then it waits for the creating device.
+- A device added to the account (3.2.1, section 12) has recorded no list
+  of its own account. It first records, as checked, the list its approver
+  handed over (`deviceList`, 3.2.1) or the account record carries (12.4),
+  verified under the identity key: the *anchor*. A list the server then
+  shows with a lower counter is refused as older, so a server cannot
+  replay a list from before a device was signed out. Without an anchor, a
+  device added to the account takes only a list that names it, one signed
+  after it existed; any other is refused as *unanchored* (7.4.5), and the
+  device signs nothing from it. A device approved by one of version 3,
+  which hands no list over, is listed by its approver (below) and then
+  takes that list; one added with a passkey whose account record carries
+  no list waits until a device holding the identity key writes the record
+  again.
 - To that it adds the devices it certified in the last 24 hours, and from
   it drops the devices the person signed out on it and those whose
   certificate the directory no longer shows: the directory only ever
@@ -679,7 +695,9 @@ For an account and an answer, in this order:
    invalid*. It must be the list of the account asked about, else
    *refused, other account*. Against the list recorded for the account
    it must not have a lower counter (*refused, older*), nor the same
-   counter with other contents (*refused, conflicting*). Otherwise it is
+   counter with other contents (*refused, conflicting*). For the device's
+   own account, on a device added to it that recorded no list (no anchor,
+   3.3), it must name the device, else *refused, unanchored*. Otherwise it is
    *checked*: the device records its counter, digest and devices, and at
    first contact pins the identity key.
 4. **No list.** If the device recorded a list for the account, the list
@@ -829,9 +847,11 @@ keys and can fork the group.
 
 The core writes state format 4, which adds what admission (7.4.5) and the
 signing rule (3.3) need: the devices of each recorded device list, and
-for the device's own account whether a list ever named it, the devices it
-certified and when, the devices the person signed out on it, and whether
-it created the account. When each gap in a conversation was first seen
+for the device's own account whether a list ever named it, the newest
+list of it the device checked (the anchor it hands over), the devices of
+a list it signed and has not seen back, the devices it certified and
+when, the devices the person signed out on it, and whether it created the
+account. When each gap in a conversation was first seen
 (7.4.5, step 6) is kept in memory only. Format 3 added the highest account
 record counter the device has seen (12.4). The core opens a format 1 blob
 with each of its groups a DM, and format 2 and 3 blobs as they are; their
@@ -873,8 +893,9 @@ core (`state-v2.json`), which the other build opens, uses, and adds a
 passkey device from, two devices' state saved by the version 3 core with
 the device list they recorded (`state-v3.json`), and admission from a pin,
 the lists checked before and an answer, to the state of the account's list,
-for every reason a list is refused and for first contact
-(`admission.json`). Admission of key packages is tested, not given as
+for every reason a list is refused and for first contact, and for a device
+added with a passkey, from its anchor and the list it is shown, to what it
+signs (`admission.json`). Admission of key packages is tested, not given as
 vectors, since key packages are not deterministic.
 
 ## 11. Handshake transport
@@ -1161,8 +1182,15 @@ added:
 {"verified": [{"account": "bob", "identityKey": "<identity key>"}],
  "conversations": [{"conversationId": "…", "groupId": "…", "peer": "bob", "on": true}],
  "devices": [{"deviceId": "<32 hex digits>", "added": "passkey",
-              "passkey": "YubiKey", "at": 1795841882000}]}
+              "passkey": "YubiKey", "at": 1795841882000}],
+ "deviceList": "<DeviceList>"}
 ```
+
+`deviceList` is the newest list of the account that the writing device
+checked, as it arrived, in standard base64 with padding, as in the code
+handover. A device added with a passkey records it as its anchor (3.3)
+before it reads its own list from the server. A device writes the record
+again when it checked a newer list.
 
 `added` is `first`, `code` or `passkey`; `passkey` is the passkey's name
 when it was one; `at` is milliseconds since 1970. A device that rewrites

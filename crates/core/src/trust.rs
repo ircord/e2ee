@@ -236,6 +236,45 @@ mod tests {
     }
 
     #[test]
+    fn older_formats_keep_pins_marks_and_lists() {
+        let pin = |k: u8, verified| Pin {
+            identity_key: [k; 32],
+            verified,
+        };
+        let v1 = TrustStoreV1 {
+            pins: [("bob".to_string(), pin(1, true))].into(),
+        };
+        let store: TrustStore = v1.into();
+        assert_eq!(store.get("bob"), Some(&pin(1, true)));
+        let v2 = TrustStoreV2 {
+            pins: [
+                ("bob".to_string(), pin(1, true)),
+                ("carol".to_string(), pin(2, false)),
+            ]
+            .into(),
+            lists: [(
+                "bob".to_string(),
+                ListSeenV2 {
+                    counter: 7,
+                    digest: [3; 32],
+                },
+            )]
+            .into(),
+        };
+        let store: TrustStore = v2.into();
+        assert_eq!(store.get("bob"), Some(&pin(1, true)));
+        assert_eq!(store.get("carol"), Some(&pin(2, false)));
+        assert_eq!(
+            store.device_list("bob"),
+            Some(&ListSeen {
+                counter: 7,
+                digest: [3; 32],
+                devices: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
     fn replacing_drops_verification() {
         let mut store = TrustStore::default();
         store.pin_new("bob", [1; 32]);

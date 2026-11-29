@@ -66,6 +66,11 @@ pub enum ListRefused {
     Invalid,
     /// Signed by, or presenting, another identity key than the pinned one.
     IdentityChanged,
+    /// This account's own list, on a device that was added to the account
+    /// and has recorded none: not the list its approver handed over
+    /// (`anchor_device_list`), and not naming this device, so it may be an
+    /// older list the server replays.
+    Unanchored,
 }
 
 impl ListRefused {
@@ -79,6 +84,7 @@ impl ListRefused {
             Self::OtherAccount => "other-account",
             Self::Invalid => "invalid",
             Self::IdentityChanged => "identity-changed",
+            Self::Unanchored => "unanchored",
         }
     }
 }
@@ -618,7 +624,12 @@ impl<S: Storage> Device<S> {
             let base: BTreeSet<DeviceId> = match &listed {
                 Some(list) if !list.contains(&me) && was_listed => return Ok(ListStep::SignedOut),
                 Some(list) => list.iter().copied().chain([me]).collect(),
-                None if mine.created => shown.clone(),
+                // Once only: after signing its first list, it signs the same
+                // devices again until it sees one back.
+                None if mine.created => match &mine.pending {
+                    Some(pending) => pending.iter().copied().collect(),
+                    None => shown.clone(),
+                },
                 // An added device without a list waits while the directory
                 // shows a device it would drop: the device that created the
                 // account starts the list, or the person signs that device
@@ -649,10 +660,73 @@ impl<S: Storage> Device<S> {
                 .map_or(1, |l| l.counter + 1);
             let identity = d.held_identity()?;
             let list = DeviceList::sign(identity, &account, counter, &next)?;
+            d.state.own.pending = Some(next);
             Ok(ListStep::Publish {
                 list: list.to_bytes(),
                 counter,
             })
+        })
+    }
+
+    /// The newest list of this account that this device checked, as it
+    /// arrived. An approver hands it to the device it approves (the code
+    /// handover's `deviceList`, `docs/wire.md` 3.2.1), and a device that
+    /// holds the identity key puts it in the account record (12.4), so that
+    /// a device added later starts from it (`anchor_device_list`). `None`
+    /// until this device checked one with this version.
+    pub fn own_device_list(&self) -> Option<&[u8]> {
+        self.state.own.list.as_deref()
+    }
+
+    /// Records the list of this account that an approver handed over, or
+    /// that the account record carried, as checked: verified under this
+    /// account's identity key. Call it once the device has its certificate
+    /// and before its first `next_device_list` or `admit` of this account:
+    /// from then on a list older than it is refused as `Older`, and until
+    /// then a list that does not name this device is refused as
+    /// `Unanchored`. A list older than one this device checked changes
+    /// nothing; one with the same counter and other contents is refused.
+    pub fn anchor_device_list(&mut self, list: &[u8]) -> Result<()> {
+        let key = self.own_certificate()?.identity_key;
+        let account = self.state.account.clone();
+        let list = DeviceList::from_bytes(list)?;
+        if list.account != account {
+            return Err(Error::Membership(
+                "the anchored list is of another account".into(),
+            ));
+        }
+        if list.identity_key != key {
+            return Err(Error::IdentityChanged {
+                account,
+                pinned: key,
+                presented: list.identity_key,
+            });
+        }
+        match self
+            .state
+            .trust
+            .compare_list(&account, list.counter, &list.digest())
+        {
+            Err(ListRefused::Older) => return Ok(()),
+            Err(_) => {
+                return Err(Error::Membership(
+                    "the anchored list conflicts with the list this device checked".into(),
+                ));
+            }
+            Ok(()) => {}
+        }
+        let check = ListCheck {
+            state: ListState::Checked {
+                counter: list.counter,
+            },
+            identity_change: None,
+            key: Some(key),
+            first_contact: false,
+            list: Some(list),
+        };
+        self.transact(|d| {
+            d.record(&account, &check);
+            Ok(())
         })
     }
 
@@ -842,6 +916,17 @@ impl<S: Storage> Device<S> {
         {
             return Ok(refused(r));
         }
+        // A device added to the account has nothing recorded until its
+        // approver's list is anchored. Without it, only a list that names
+        // the device is taken: one signed after the device existed, which
+        // no replay of an older list can be (`docs/wire.md` 3.3).
+        if account == self.state.account
+            && !self.state.own.created
+            && self.state.trust.device_list(account).is_none()
+            && !list.devices.contains(&self.state.device_id)
+        {
+            return Ok(refused(ListRefused::Unanchored));
+        }
         Ok(ListCheck {
             state: ListState::Checked {
                 counter: list.counter,
@@ -864,8 +949,11 @@ impl<S: Storage> Device<S> {
         self.state
             .trust
             .record_list(account, list.counter, list.digest(), &list.devices);
-        if account == self.state.account && list.devices.contains(&self.state.device_id) {
-            self.state.own.listed = true;
+        if account == self.state.account {
+            let own = &mut self.state.own;
+            own.listed |= list.devices.contains(&self.state.device_id);
+            own.list = Some(list.to_bytes());
+            own.pending = None;
         }
     }
 

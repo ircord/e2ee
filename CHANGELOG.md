@@ -34,7 +34,9 @@
   device held back is reported. The adding calls take the server's answer
   instead of key packages and expected devices, `next_device_list`,
   `sign_out` and `remove_unlisted` replace signing, checking and removing by
-  hand, and `key_package_device`, `check_device_list`, `sign_device_list`
+  hand, a device added with a code or a passkey starts from the list its
+  approver or the account record hands over (`own_device_list`,
+  `anchor_device_list`), so a replayed older list is refused, and `key_package_device`, `check_device_list`, `sign_device_list`
   and `remove_devices` are gone. Device state of versions 1 to 3 opens as
   it is.
 - The wire specification now pins how attached files are encrypted

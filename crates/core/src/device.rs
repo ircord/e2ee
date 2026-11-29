@@ -163,6 +163,13 @@ struct OwnList {
     certified: Vec<(DeviceId, u64)>,
     /// The devices the person signed out on this device.
     signed_out: Vec<DeviceId>,
+    /// The newest list of this account that this device checked, as it
+    /// arrived: what an approver hands over (`own_device_list`).
+    list: Option<Vec<u8>>,
+    /// The devices of the list this device signed and has not seen back:
+    /// a device that created the account signs these again rather than
+    /// read its directory a second time.
+    pending: Option<Vec<DeviceId>>,
 }
 
 impl OwnList {

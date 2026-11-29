@@ -75,6 +75,7 @@ function publishAlice(certificates) {
   ok(alice.nextDeviceList(aliceDirectory(certificates), now).step === "current", "alice's list is current");
 }
 publishAlice([alice.certificate]);
+const firstAliceList = aliceList;
 
 // 1. Wasm starts a DM with the native device.
 const bobKps = await native("key_packages", { n: 2 });
@@ -220,6 +221,22 @@ const letIn = alice.addDevices(g, [{ account: "alice", answer: aliceClaim(listed
 ok(letIn.welcome instanceof Uint8Array, "wasm adds the listed device");
 ok(letIn.added.length === 1 && letIn.added[0].deviceId === listedDevice.deviceId, "only the listed device");
 alice.discardCommit(g);
+
+// 9. A device added with a passkey starts from the list the account record
+// carries: before that it takes no list that leaves it out, and after it a
+// replayed older list is refused.
+const passkeyLaptop = wasm.E2eeDevice.createFromPasskey(memoryStore(), "alice", aliceWrap, prf, alice.identityKey);
+const shown = (deviceList) => ({
+  identityKey: alice.identityKey, deviceList,
+  certificates: [alice.certificate, listedDevice.certificate, passkeyLaptop.certificate],
+});
+let laptopStep = passkeyLaptop.nextDeviceList(shown(firstAliceList), now);
+ok(laptopStep.step === "held" && laptopStep.reason === "unanchored", "an unanchored device signs nothing");
+passkeyLaptop.anchorDeviceList(alice.ownDeviceList);
+laptopStep = passkeyLaptop.nextDeviceList(shown(firstAliceList), now);
+ok(laptopStep.step === "held" && laptopStep.reason === "older", "the anchor refuses a replayed list");
+laptopStep = passkeyLaptop.nextDeviceList(shown(aliceList), now);
+ok(laptopStep.step === "publish" && laptopStep.counter === own.list.counter + 1, "the laptop adds itself to the newest list");
 
 child.stdin.end();
 console.log(`interop: ${checks} checks passed between wasm and native`);
