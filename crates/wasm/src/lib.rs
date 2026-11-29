@@ -578,13 +578,16 @@ impl E2eeDevice {
         self.inner.seal_account_record(json).map_err(to_js)
     }
 
-    /// Opens the account record. Returns `{ counter, json }`.
+    /// Opens the account record, and anchors the list it carries. Returns
+    /// `{ counter, json, listStale }`; seal the record again when
+    /// `listStale` is set.
     #[wasm_bindgen(js_name = openAccountRecord)]
     pub fn open_account_record(&mut self, record: &[u8]) -> Result<JsValue, JsValue> {
         let r = self.inner.open_account_record(record).map_err(to_js)?;
         Ok(Obj::new()
             .set("counter", r.counter as f64)
             .set("json", r.json.as_str())
+            .set("listStale", r.list_stale)
             .done())
     }
 

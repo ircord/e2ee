@@ -478,7 +478,24 @@ fn format_4_keeps_the_devices_of_each_checked_list() {
 /// Alice approved a device and later signed it out (her list 3 drops it).
 /// A device she adds afterwards with a passkey is shown list 2, which still
 /// names the signed-out device, next to that device's certificate.
-fn replay() -> (Directory, Dev, Dev, Fetched, Vec<u8>) {
+struct Replay {
+    dir: Directory,
+    laptop: Dev,
+    stolen: Dev,
+    /// Alice's directory as it was before the sign-out, with the laptop.
+    replayed: Fetched,
+    /// Alice's newest list, as her account record or approval carries it.
+    anchor: Vec<u8>,
+    wrap: Vec<u8>,
+    identity_key: [u8; 32],
+}
+
+fn passkey_device(wrap: &[u8], identity_key: [u8; 32]) -> Dev {
+    Device::create_from_passkey(MemoryStorage::new(), "alice", wrap, &[1; 32], identity_key)
+        .unwrap()
+}
+
+fn replay() -> Replay {
     let mut dir = Directory::new();
     let mut alice = account(&mut dir, "alice");
     let stolen = further(&mut dir, &mut alice);
@@ -490,20 +507,22 @@ fn replay() -> (Directory, Dev, Dev, Fetched, Vec<u8>) {
     };
     assert_eq!(counter, 3);
     let wrap = alice.seal_passkey_wrap(b"credential", &[1; 32]).unwrap();
-    let laptop = Device::create_from_passkey(
-        MemoryStorage::new(),
-        "alice",
-        &wrap,
-        &[1; 32],
-        alice.identity_key().unwrap(),
-    )
-    .unwrap();
+    let identity_key = alice.identity_key().unwrap();
+    let laptop = passkey_device(&wrap, identity_key);
     let mut shown = older.unwrap();
     shown
         .certificates
         .push(laptop.certificate().unwrap().to_bytes());
     let anchor = alice.own_device_list().unwrap().to_vec();
-    (dir, laptop, stolen, Some(shown), anchor)
+    Replay {
+        dir,
+        laptop,
+        stolen,
+        replayed: Some(shown),
+        anchor,
+        wrap,
+        identity_key,
+    }
 }
 
 /// The review's reproduction: before the anchor, the laptop signed list 2
@@ -511,7 +530,13 @@ fn replay() -> (Directory, Dev, Dev, Fetched, Vec<u8>) {
 /// Alice's list and, through its own-account work, into her conversations.
 #[test]
 fn a_replayed_older_own_list_does_not_relist_a_signed_out_device() {
-    let (_, mut laptop, stolen, replayed, anchor) = replay();
+    let Replay {
+        mut laptop,
+        stolen,
+        replayed,
+        anchor,
+        ..
+    } = replay();
     // The account record carried Alice's newest list; the laptop starts
     // from it, and the replay is older.
     laptop.anchor_device_list(&anchor).unwrap();
@@ -529,7 +554,13 @@ fn a_replayed_older_own_list_does_not_relist_a_signed_out_device() {
 /// so a client that forgets to anchor is not open to the replay either.
 #[test]
 fn an_added_device_without_an_anchor_takes_only_a_list_that_names_it() {
-    let (mut dir, mut laptop, _stolen, replayed, anchor) = replay();
+    let Replay {
+        mut dir,
+        mut laptop,
+        replayed,
+        anchor,
+        ..
+    } = replay();
     assert_eq!(
         laptop.next_device_list(&replayed, NOW).unwrap(),
         ListStep::Held(ListRefused::Unanchored)
@@ -560,7 +591,14 @@ fn an_added_device_without_an_anchor_takes_only_a_list_that_names_it() {
 
 #[test]
 fn an_anchor_must_be_this_accounts_list_under_its_key() {
-    let (_, mut laptop, _, _, anchor) = replay();
+    let Replay {
+        mut laptop,
+        replayed,
+        anchor,
+        wrap,
+        identity_key,
+        ..
+    } = replay();
     let mut dir = Directory::new();
     account(&mut dir, "bob");
     assert!(matches!(
@@ -577,13 +615,34 @@ fn an_anchor_must_be_this_accounts_list_under_its_key() {
     laptop.anchor_device_list(&anchor).unwrap();
     // The same list again is fine; an older one changes nothing.
     laptop.anchor_device_list(&anchor).unwrap();
+    let older = replayed.as_ref().unwrap().device_list.clone().unwrap();
+    laptop.anchor_device_list(&older).unwrap();
+    assert_eq!(laptop.own_device_list(), Some(&anchor[..]));
+    assert_eq!(laptop.trust().device_list("alice").unwrap().counter, 3);
+    // A second device anchored at list 2 signs another list 3, which
+    // conflicts with the one the laptop holds.
+    let mut other = passkey_device(&wrap, identity_key);
+    other.anchor_device_list(&older).unwrap();
+    let mut shown = replayed.clone().unwrap();
+    shown
+        .certificates
+        .push(other.certificate().unwrap().to_bytes());
+    let ListStep::Publish { list, counter } = other.next_device_list(&Some(shown), NOW).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(counter, 3);
+    assert!(matches!(
+        laptop.anchor_device_list(&list),
+        Err(Error::Membership(_))
+    ));
     assert_eq!(laptop.own_device_list(), Some(&anchor[..]));
 }
 
 /// A code approval hands the approver's list over with the certificate.
 #[test]
 fn a_code_approved_device_starts_from_its_approvers_list() {
-    let (_, _, _, replayed, _) = replay();
+    let Replay { replayed, .. } = replay();
     let mut dir = Directory::new();
     let mut alice = account(&mut dir, "alice");
     let mut phone = Device::create_device(MemoryStorage::new(), "alice").unwrap();
@@ -669,4 +728,116 @@ fn a_device_signed_out_here_leaves_the_list_though_the_server_shows_it() {
         DeviceList::from_bytes(&list).unwrap().devices,
         vec![bob.device_id()]
     );
+}
+
+/// What the anchor cannot do: a device made from a passkey has opened no
+/// record yet, so a server that serves an account record from before the
+/// sign-out hands it an older anchor, and the signed-out device is listed
+/// again (`docs/wire.md` 3.3, 12.6). Only a code approval, from a live
+/// device, gives a fresh anchor. This pins the residual.
+#[test]
+fn an_older_account_record_gives_an_older_anchor() {
+    let Replay {
+        mut laptop,
+        stolen,
+        replayed,
+        ..
+    } = replay();
+    let older = replayed.as_ref().unwrap().device_list.clone().unwrap();
+    laptop.anchor_device_list(&older).unwrap();
+    let ListStep::Publish { list, .. } = laptop.next_device_list(&replayed, NOW).unwrap() else {
+        panic!()
+    };
+    assert!(
+        DeviceList::from_bytes(&list)
+            .unwrap()
+            .devices
+            .contains(&stolen.device_id())
+    );
+}
+
+/// The account record carries the list: the core stamps it in when it
+/// seals a record and anchors it when it opens one, so a device added with
+/// a passkey, with no other device left, still joins its own list.
+#[test]
+fn a_passkey_device_anchors_the_list_its_account_record_carries() {
+    let mut dir = Directory::new();
+    let alice = account(&mut dir, "alice");
+    let record = alice.seal_account_record(r#"{"verified":[]}"#).unwrap();
+    let wrap = alice.seal_passkey_wrap(b"credential", &[1; 32]).unwrap();
+    let mut laptop = passkey_device(&wrap, alice.identity_key().unwrap());
+    drop(alice);
+    let opened = laptop.open_account_record(&record).unwrap();
+    assert!(!opened.list_stale);
+    assert!(opened.json.contains("\"verified\":[]"));
+    assert_eq!(laptop.own_device_list(), dir.list("alice").as_deref());
+    dir.register(&laptop);
+    let ListStep::Publish { list, counter } = dir.publish(&mut laptop, NOW) else {
+        panic!("the laptop signs itself in")
+    };
+    assert_eq!(counter, 2);
+    assert!(
+        DeviceList::from_bytes(&list)
+            .unwrap()
+            .devices
+            .contains(&laptop.device_id())
+    );
+}
+
+/// A record written before a device checked its list, or by an earlier
+/// core, has no list: opening it says to write it again, and the next
+/// record carries the list.
+#[test]
+fn a_record_without_the_list_is_marked_stale_and_sealed_with_it() {
+    let mut dir = Directory::new();
+    let mut alice = Device::create_account(MemoryStorage::new(), "alice").unwrap();
+    let bare = alice.seal_account_record("{}").unwrap();
+    dir.register(&alice);
+    dir.publish(&mut alice, NOW);
+    let opened = alice.open_account_record(&bare).unwrap();
+    assert!(opened.list_stale);
+    assert_eq!(opened.json, "{}");
+    let fresh = alice.seal_account_record(&opened.json).unwrap();
+    let again = alice.open_account_record(&fresh).unwrap();
+    assert!(!again.list_stale);
+    assert!(again.json.contains("deviceList"));
+}
+
+/// A record whose list is not this account's under its key is refused.
+#[test]
+fn a_record_with_a_foreign_list_is_refused() {
+    let mut dir = Directory::new();
+    // A sealer with no list of its own keeps the field the JSON carries.
+    let alice = Device::create_account(MemoryStorage::new(), "alice").unwrap();
+    let bob = account(&mut dir, "bob");
+    let bobs = base64_of(&dir.list("bob").unwrap());
+    drop(bob);
+    let record = alice
+        .seal_account_record(&format!(r#"{{"deviceList":"{bobs}"}}"#))
+        .unwrap();
+    let wrap = alice.seal_passkey_wrap(b"credential", &[1; 32]).unwrap();
+    let mut laptop = passkey_device(&wrap, alice.identity_key().unwrap());
+    assert!(laptop.open_account_record(&record).is_err());
+    assert_eq!(laptop.own_device_list(), None);
+}
+
+fn base64_of(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }

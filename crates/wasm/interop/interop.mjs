@@ -180,7 +180,10 @@ const bobWrap = unhex(await native("passkey_wrap", { credential: hex(cred), prf:
 const bobLaptop = wasm.E2eeDevice.createFromHandoff(memoryStore(), "bob", bobWrap, back, bobKey);
 ok(bobLaptop.holdsIdentity && hex(bobLaptop.identityKey) === hex(bobKey), "wasm added a device from the native wrap");
 const record = bobLaptop.openAccountRecord(unhex(await native("account_record", { json: '{"verified":[]}' })));
-ok(record.counter === 1 && record.json === '{"verified":[]}', "wasm opened the native account record");
+const recordJson = JSON.parse(record.json);
+ok(record.counter === 1 && recordJson.verified.length === 0, "wasm opened the native account record");
+ok(hex(Buffer.from(recordJson.deviceList, "base64")) === hex(bobList), "the native core put its list in the record");
+ok(hex(bobLaptop.ownDeviceList) === hex(bobList) && !record.listStale, "wasm anchored the record's list");
 assert.throws(
   () => wasm.E2eeDevice.createFromPasskey(memoryStore(), "bob", bobWrap, new Uint8Array(32), bobKey),
   (e) => e.code === "passkey",

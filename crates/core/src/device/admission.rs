@@ -687,6 +687,13 @@ impl<S: Storage> Device<S> {
     /// `Unanchored`. A list older than one this device checked changes
     /// nothing; one with the same counter and other contents is refused.
     pub fn anchor_device_list(&mut self, list: &[u8]) -> Result<()> {
+        self.own_certificate()?;
+        self.transact(|d| d.anchor(list))
+    }
+
+    /// `anchor_device_list` inside a transaction: also run by
+    /// `open_account_record` on the record's `deviceList`.
+    pub(super) fn anchor(&mut self, list: &[u8]) -> Result<()> {
         let key = self.own_certificate()?.identity_key;
         let account = self.state.account.clone();
         let list = DeviceList::from_bytes(list)?;
@@ -724,10 +731,8 @@ impl<S: Storage> Device<S> {
             first_contact: false,
             list: Some(list),
         };
-        self.transact(|d| {
-            d.record(&account, &check);
-            Ok(())
-        })
+        self.record(&account, &check);
+        Ok(())
     }
 
     /// Certifies another device of this account, and remembers that this
@@ -919,7 +924,7 @@ impl<S: Storage> Device<S> {
         // A device added to the account has nothing recorded until its
         // approver's list is anchored. Without it, only a list that names
         // the device is taken: one signed after the device existed, which
-        // no replay of an older list can be (`docs/wire.md` 3.3).
+        // no replay of a list from before it can be (`docs/wire.md` 3.3).
         if account == self.state.account
             && !self.state.own.created
             && self.state.trust.device_list(account).is_none()

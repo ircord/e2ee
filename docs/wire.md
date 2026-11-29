@@ -162,7 +162,7 @@ padding, as the backend's JSON carries them:
 | `identity` | The account's identity key, sealed to the new device (below), from version 3. Every approved device holds it, so any of them can approve another, sign the device list and turn on a passkey (section 12). Approvers of version 2 leave it out |
 | `verified` | The accounts whose identity the person verified (4.1), with the key verified |
 | `conversations` | The account's encrypted conversations: the client's own id for the conversation, its group id as text (7.6) or empty when it has no group now, the other account, whether encryption is on, and who turned it on or off and when (milliseconds since 1970), both optional |
-| `deviceList` | The newest list of the account (3.3) that the approving device checked, as it arrived, from this version on; left out when it has none. The new device records it as checked before it reads its own list from the server, verified under the identity key of its certificate: the anchor of 3.3 |
+| `deviceList` | The newest list of the account (3.3) that the approving device checked, as it arrived; left out when it has none. Approvers of an earlier core leave it out. The new device records it as checked before it reads its own list from the server, verified under the identity key of its certificate: the anchor of 3.3 |
 
 Unknown fields are ignored.
 
@@ -236,8 +236,7 @@ account (steps 1 to 4 of 7.4.5, on its own directory), never from the
 server's directory alone: a signed-out device keeps a valid certificate,
 so a server that shows it again must not get it back into the list.
 
-- If the answer's list is refused (withheld, older, conflicting, of
-  another account, invalid, or under another identity key), the device
+- If the answer's list is refused for any reason (7.4.5), the device
   signs nothing.
 - With a checked list, it starts from that list, and adds itself if no
   list it checked named it before. If one did and the newest does not, it
@@ -254,15 +253,20 @@ so a server that shows it again must not get it back into the list.
   of its own account. It first records, as checked, the list its approver
   handed over (`deviceList`, 3.2.1) or the account record carries (12.4),
   verified under the identity key: the *anchor*. A list the server then
-  shows with a lower counter is refused as older, so a server cannot
-  replay a list from before a device was signed out. Without an anchor, a
-  device added to the account takes only a list that names it, one signed
-  after it existed; any other is refused as *unanchored* (7.4.5), and the
-  device signs nothing from it. A device approved by one of version 3,
-  which hands no list over, is listed by its approver (below) and then
-  takes that list; one added with a passkey whose account record carries
-  no list waits until a device holding the identity key writes the record
-  again.
+  shows with a lower counter is refused as older: a server cannot get the
+  device to take a list older than its anchor. A code approver's anchor is
+  the newest list it checked, from a live device. A passkey device's
+  anchor is only as new as the account record the server serves, which
+  may predate a sign-out (12.6). Without an anchor, a device added to the
+  account takes only a list that names it, one signed after it existed;
+  any other is refused as *unanchored* (7.4.5), and the device signs
+  nothing from it. A client MUST NOT anchor a list the server shows. A
+  device approved by an earlier core, which hands no list over, is listed
+  by its approver (below) and then takes that list. A device added with a
+  passkey whose account record carries no list waits until a device
+  holding the identity key writes the record again (12.4); if no such
+  device is left, it cannot join its own list, and the account starts
+  fresh.
 - To that it adds the devices it certified in the last 24 hours, and from
   it drops the devices the person signed out on it and those whose
   certificate the directory no longer shows: the directory only ever
@@ -740,7 +744,9 @@ present an account the device never saw with any key and devices, which
 is trust on first use as everywhere in this design, and which comparing
 security codes (4.1) answers; and hide one of an account's own devices
 from the directory, which a device holding the identity key then signs
-out of the list (3.3), a denial of service only.
+out of the list (3.3), a denial of service only. And it can serve a device
+added with a passkey an account record from before a sign-out, whose
+older list that device then builds on (12.6).
 
 #### 7.4.6 Rejoining
 
@@ -1188,9 +1194,15 @@ added:
 
 `deviceList` is the newest list of the account that the writing device
 checked, as it arrived, in standard base64 with padding, as in the code
-handover. A device added with a passkey records it as its anchor (3.3)
-before it reads its own list from the server. A device writes the record
-again when it checked a newer list.
+handover. The core sets it whenever it seals a record, unless the JSON
+carries a newer list. Opening a record, the core records the list as its
+anchor (3.3), verified under the identity key, and refuses a record whose
+list is another account's or under another key. A device holding the
+identity key writes the record again when the record's list is behind the
+newest it checked, or missing, which opening the record reports, and when
+it checks a newer list of its own account. Records written before this
+field existed have none: a device added with a passkey from such a record
+waits (3.3).
 
 `added` is `first`, `code` or `passkey`; `passkey` is the passkey's name
 when it was one; `at` is milliseconds since 1970. A device that rewrites
@@ -1262,7 +1274,9 @@ history, can seal a hand-off of their own to it. Therefore:
 - Serve an older record: the new device misses verification marks or
   encrypted conversations added since, until a device of the account that
   saw the newer one writes it again. Devices that saw a newer one refuse
-  it.
+  it. The new device also anchors that record's older device list (3.3),
+  and may sign a device that was signed out since back into the list:
+  only an approval with a code, from a live device, gives a fresh anchor.
 - Serve either of two records written with the same counter: devices may
   differ until one of them writes the next.
 - Serve a wrap of an older identity: refused (12.3).

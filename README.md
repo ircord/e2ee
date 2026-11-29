@@ -83,9 +83,9 @@ const device = state ? E2eeDevice.open(store) : E2eeDevice.createAccount(store, 
 const keyPackages = device.keyPackages(10);        // publish to the key directory
 // The account's device list: the core signs on top of the newest list it
 // checked (the directory only removes devices); upload on "publish", then
-// call again with the server's newest list. A device added with a code or a
-// passkey first anchors the list its approver or the account record handed
-// over (anchorDeviceList).
+// call again with the server's newest list. A device approved with a code
+// first anchors the list its approver handed over (anchorDeviceList); opening
+// the account record anchors the list the record carries.
 const step = device.nextDeviceList(ownDirectory, Date.now());
 
 // What the server returned about an account goes in as it arrived; the core
