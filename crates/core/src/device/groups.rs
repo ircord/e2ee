@@ -1,5 +1,6 @@
-//! Groups of several accounts, candidate commits, rejoining, and signed
-//! device lists (`docs/wire.md`, sections 3.3, 7.4 and 7.5).
+//! Groups of several accounts, candidate commits and rejoining
+//! (`docs/wire.md`, sections 7.4 and 7.5). Adding devices is in
+//! `admission.rs`.
 
 use super::*;
 use crate::group::{Admin, MAX_GROUP_ACCOUNTS, MAX_GROUP_DEVICES, RejoinRequest};
@@ -15,6 +16,10 @@ pub struct GroupCreated {
     pub commit: Vec<u8>,
     /// The Welcome for every added device.
     pub welcome: Vec<u8>,
+    /// The devices the commit added, as their certificates name them.
+    pub added: Vec<DeviceRef>,
+    /// One per person picked, in order, then this account's.
+    pub admissions: Vec<Admission>,
 }
 
 /// A group this device joined from a Welcome.
@@ -56,7 +61,7 @@ pub struct Resolution {
 
 /// The devices of a group after a change: no device twice, one identity key
 /// per account, and within the size limits.
-fn check_tree<'a>(certs: impl Iterator<Item = &'a DeviceCertificate>) -> Result<()> {
+pub(super) fn check_tree<'a>(certs: impl Iterator<Item = &'a DeviceCertificate>) -> Result<()> {
     let mut keys: BTreeMap<&str, [u8; 32]> = BTreeMap::new();
     let mut devices = BTreeSet::new();
     for c in certs {
@@ -89,7 +94,7 @@ fn same_admin(a: &Admin, c: &DeviceCertificate) -> bool {
 
 /// The admins present in a group: the leaves the settings name, or, when
 /// none is present, the leaf with the lowest index (`docs/wire.md` 7.4.3).
-fn admins_present(
+pub(super) fn admins_present(
     settings: &GroupSettings,
     members: &[(LeafNodeIndex, DeviceCertificate)],
 ) -> BTreeSet<Admin> {
@@ -111,75 +116,6 @@ fn admins_present(
 }
 
 impl<S: Storage> Device<S> {
-    /// Starts a group titled `title`. `key_packages` holds one key package
-    /// for each device to add: the people picked, and this account's other
-    /// devices. Each must declare support for groups, and be of a device in
-    /// `expected`, as its own certificate names it: the devices the caller
-    /// means to add, from the device lists it checked (`docs/wire.md`
-    /// 7.4.5). A device in `expected` without a package is not an error.
-    /// The device merges the commit at once and becomes the group's
-    /// creator.
-    pub fn create_group(
-        &mut self,
-        title: &str,
-        key_packages: &[Vec<u8>],
-        expected: &[DeviceRef],
-    ) -> Result<GroupCreated> {
-        let own = self.own_certificate()?.clone();
-        let settings = GroupSettings::new(
-            title,
-            Admin {
-                account: own.account.clone(),
-                identity_key: own.identity_key,
-            },
-        )?;
-        self.transact(|d| {
-            let mut new_pins = BTreeMap::new();
-            let (kps, mut refs) =
-                d.check_key_packages(None, key_packages, Some(expected), &mut new_pins)?;
-            if !refs.iter().any(|r| r.account != d.state.account) {
-                return Err(Error::Membership("a group needs another account".into()));
-            }
-            let certs = kps
-                .iter()
-                .map(|kp| {
-                    let leaf = kp.leaf_node();
-                    certificate_of(leaf.credential(), leaf.signature_key().as_slice())
-                })
-                .collect::<Result<Vec<_>>>()?;
-            check_tree(core::iter::once(&own).chain(certs.iter()))?;
-            let group_id = crate::codec::random::<GROUP_ID_LEN>()?.to_vec();
-            let config = create_config(GROUP_PAST_EPOCHS)
-                .with_group_context_extensions(group_extensions(&settings)?)
-                .build();
-            let mut group = MlsGroup::new_with_group_id(
-                &d.provider,
-                &d.key,
-                &config,
-                GroupId::from_slice(&group_id),
-                d.credential()?,
-            )
-            .map_err(mls)?;
-            let (commit, welcome, _) = group.add_members(&d.provider, &d.key, &kps).map_err(mls)?;
-            group.merge_pending_commit(&d.provider).map_err(mls)?;
-            for (account, key) in new_pins {
-                d.state.trust.pin_new(&account, key);
-            }
-            d.state
-                .groups
-                .insert(group_id.clone(), GroupMeta::new(GroupKind::Group));
-            refs.push(DeviceRef::from(&own));
-            refs.sort();
-            Ok(GroupCreated {
-                group_id: GroupIdBytes(group_id),
-                settings: settings.clone(),
-                members: refs,
-                commit: ser("commit", &commit)?,
-                welcome: ser("welcome", &welcome)?,
-            })
-        })
-    }
-
     /// Joins a group from a Welcome, after checking every member. An
     /// identity key that differs from a pin is reported, not refused. A
     /// Welcome for a group this device already holds is accepted only while
@@ -559,21 +495,15 @@ impl<S: Storage> Device<S> {
             if d.meta(group_id)?.kind != GroupKind::Group {
                 return Err(Error::State("only groups take rejoin requests"));
             }
-            let mut new_pins = BTreeMap::new();
-            let (kps, refs) = d.check_key_packages(
-                None,
-                core::slice::from_ref(&request.key_package),
-                None,
-                &mut new_pins,
-            )?;
-            let key: [u8; 32] = kps[0]
+            let (kp, target) =
+                d.check_rejoin_package(&request.key_package, &mut BTreeMap::new())?;
+            let key: [u8; 32] = kp
                 .leaf_node()
                 .signature_key()
                 .as_slice()
                 .try_into()
                 .map_err(|_| malformed("key package", "signature key is not 32 bytes"))?;
             request.verify(&key)?;
-            let target = &refs[0];
             if target.account != irc_account {
                 return Err(Error::SenderMismatch {
                     credential: target.account.clone(),
@@ -584,7 +514,7 @@ impl<S: Storage> Device<S> {
             let (index, _) = d
                 .member_certificates(&group)?
                 .into_iter()
-                .find(|(_, c)| DeviceRef::from(c) == *target)
+                .find(|(_, c)| DeviceRef::from(c) == target)
                 .ok_or_else(|| {
                     Error::Membership("that device is not in the group: add it instead".into())
                 })?;
@@ -596,7 +526,7 @@ impl<S: Storage> Device<S> {
                     "the rejoin request is not behind the group".into(),
                 ));
             }
-            let fresh = kps[0].leaf_node().encryption_key();
+            let fresh = kp.leaf_node().encryption_key();
             if group
                 .members()
                 .any(|m| openmls::treesync::EncryptionKey::from(m.encryption_key) == *fresh)
@@ -606,7 +536,7 @@ impl<S: Storage> Device<S> {
                 ));
             }
             let msgs = group
-                .swap_members(&d.provider, &d.key, &[index], &kps)
+                .swap_members(&d.provider, &d.key, &[index], &[kp])
                 .map_err(mls)?;
             d.check_own_commit(group_id, &group)?;
             let out = Commit {
@@ -616,68 +546,6 @@ impl<S: Storage> Device<S> {
                 welcome: Some(ser("welcome", &msgs.welcome)?),
                 group_info: msgs.group_info.map(|g| ser("group info", &g)).transpose()?,
             };
-            d.hold_pending(group_id, &out)?;
-            Ok(out)
-        })
-    }
-
-    /// Lets a person who started fresh back in, or replaces all of an
-    /// account's devices: one commit that removes every device of
-    /// `account` and adds the key packages, which must all be of that
-    /// account, and not this device's own. Each must be of a device in
-    /// `expected`, as its own certificate names it: the devices of the
-    /// account's newest checked device list (`docs/wire.md` 7.4.5). Needs an
-    /// admin. An admin who had pinned the old identity acknowledges the
-    /// change first (`accept_identity_change`).
-    pub fn let_back_in(
-        &mut self,
-        group_id: &GroupIdBytes,
-        account: &str,
-        key_packages: &[Vec<u8>],
-        expected: &[DeviceRef],
-    ) -> Result<Commit> {
-        if account == self.state.account {
-            return Err(Error::State(
-                "use add_devices and remove_devices for own devices",
-            ));
-        }
-        self.transact(|d| {
-            if d.meta(group_id)?.kind != GroupKind::Group {
-                return Err(Error::State("only groups let people back in"));
-            }
-            let mut new_pins = BTreeMap::new();
-            let (kps, refs) =
-                d.check_key_packages(None, key_packages, Some(expected), &mut new_pins)?;
-            if refs.is_empty() || refs.iter().any(|r| r.account != account) {
-                return Err(Error::Membership(format!(
-                    "the key packages must all be of {account}"
-                )));
-            }
-            let mut group = d.load_group(group_id)?;
-            let leaves: Vec<LeafNodeIndex> = d
-                .member_certificates(&group)?
-                .into_iter()
-                .filter(|(_, c)| c.account == account)
-                .map(|(i, _)| i)
-                .collect();
-            let epoch = group.epoch().as_u64();
-            let bundle = group
-                .commit_builder()
-                .propose_removals(leaves)
-                .propose_adds(kps)
-                .load_psks(d.provider.storage())
-                .map_err(mls)?
-                .build(d.provider.rand(), d.provider.crypto(), &d.key, |_| true)
-                .map_err(mls)?
-                .stage_commit(&d.provider)
-                .map_err(mls)?;
-            let (commit, welcome, group_info) = bundle.into_contents();
-            let welcome = welcome.map(|w| MlsMessageOut::from_welcome(w, ProtocolVersion::Mls10));
-            d.check_own_commit(group_id, &group)?;
-            for (account, key) in new_pins {
-                d.state.trust.pin_new(&account, key);
-            }
-            let out = Self::commit_out(group_id, epoch, &commit, welcome, group_info)?;
             d.hold_pending(group_id, &out)?;
             Ok(out)
         })
@@ -721,73 +589,6 @@ impl<S: Storage> Device<S> {
                 .build(CIPHERSUITE, &d.provider, &d.key, credential)
                 .map_err(mls)?;
             ser("key package", bundle.key_package())
-        })
-    }
-
-    /// Signs this account's device list: the given devices, with a counter
-    /// one above the highest seen. Needs the identity key. Changes nothing
-    /// on this device: it records a list only through `check_device_list`,
-    /// so check the list the server keeps once it accepted this one. When
-    /// another device signed the same counter first, the server refuses this
-    /// list; read and check the server's, then sign again on top of it. A
-    /// device that the newest list no longer names was signed out: it signs
-    /// no list, and a pending approval it was making fails
-    /// (`docs/wire.md` 3.3).
-    pub fn sign_device_list(&self, devices: &[DeviceId]) -> Result<Vec<u8>> {
-        let identity = self
-            .identity
-            .as_ref()
-            .ok_or(Error::State("this device does not hold the identity key"))?;
-        let account = self.state.account.clone();
-        let counter = self
-            .state
-            .trust
-            .device_list(&account)
-            .map_or(1, |l| l.counter + 1);
-        Ok(DeviceList::sign(identity, &account, counter, devices)?.to_bytes())
-    }
-
-    /// Checks a signed device list against the pinned identity key and the
-    /// newest list seen for the account, records it, and reports the devices
-    /// of the account in this device's groups that the list no longer names.
-    pub fn check_device_list(&mut self, bytes: &[u8]) -> Result<DeviceListChecked> {
-        let list = DeviceList::from_bytes(bytes)?;
-        let pinned = if list.account == self.state.account {
-            self.own_certificate()?.identity_key
-        } else {
-            self.state
-                .trust
-                .get(&list.account)
-                .map(|p| p.identity_key)
-                .ok_or(Error::State("no identity is pinned for that account"))?
-        };
-        if pinned != list.identity_key {
-            return Err(Error::IdentityChanged {
-                account: list.account.clone(),
-                pinned,
-                presented: list.identity_key,
-            });
-        }
-        let mut stale = Vec::new();
-        for id in self.state.groups.keys() {
-            let id = GroupIdBytes(id.clone());
-            let group = self.load_group(&id)?;
-            for (_, c) in self.member_certificates(&group)? {
-                if c.account == list.account && !list.devices.contains(&c.device_id) {
-                    stale.push((id.clone(), DeviceRef::from(&c)));
-                }
-            }
-        }
-        self.transact(|d| {
-            d.state
-                .trust
-                .see_list(&list.account, list.counter, list.digest())
-        })?;
-        Ok(DeviceListChecked {
-            account: list.account,
-            counter: list.counter,
-            devices: list.devices,
-            stale,
         })
     }
 

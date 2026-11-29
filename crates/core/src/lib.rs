@@ -9,6 +9,10 @@
 //! The wire format is specified in `docs/wire.md`. This crate is
 //! experimental and has not been reviewed.
 //!
+//! Which devices may join a conversation is decided here too
+//! ([`Device::admit`]): a client hands over what the server returned about
+//! an account ([`AccountAnswer`]) and never picks devices out of it.
+//!
 //! Direct messages are MLS groups of two accounts; groups hold up to 32
 //! accounts, with a title and admins inside MLS. Commits are settled by
 //! [`Device::apply_candidates`]: every device tries the candidates for an
@@ -18,17 +22,33 @@
 //! A sketch of a direct message between two accounts:
 //!
 //! ```
-//! use ircord_e2ee::{Device, MemoryStorage, Payload, Received};
+//! use ircord_e2ee::{AccountAnswer, Device, ListStep, MemoryStorage, Payload, Received};
 //!
+//! let now_ms = 1_800_000_000_000;
 //! let mut alice = Device::create_account(MemoryStorage::new(), "alice")?;
 //! let mut bob = Device::create_account(MemoryStorage::new(), "bob")?;
 //!
-//! // Bob's client publishes key packages to the key directory.
-//! let bob_kps = bob.key_packages(1)?;
+//! // Bob's client signs his first device list from what his directory
+//! // shows, and publishes it with key packages.
+//! let identity_key = bob.identity_key().map(|k| k.to_vec());
+//! let directory = AccountAnswer {
+//!     identity_key: identity_key.clone(),
+//!     certificates: vec![bob.certificate().unwrap().to_bytes()],
+//!     ..AccountAnswer::default()
+//! };
+//! let ListStep::Publish { list, .. } = bob.next_device_list(&Some(directory), now_ms)? else {
+//!     unreachable!()
+//! };
 //!
-//! // Alice starts the conversation with the devices Bob's checked device
-//! // list names; the Welcome goes through the group log.
-//! let started = alice.start_dm("bob", &bob_kps, &[bob.device_ref()])?;
+//! // Alice's client claims Bob's key packages and hands the server's answer
+//! // to the core as it arrived: the core adds the devices Bob's list names.
+//! let claim = AccountAnswer {
+//!     identity_key,
+//!     device_list: Some(list),
+//!     key_packages: bob.key_packages(1)?,
+//!     certificates: Vec::new(),
+//! };
+//! let started = alice.start_dm("bob", &Some(claim), &None, now_ms)?;
 //! bob.join_dm(&started.welcome)?;
 //!
 //! // Each tag value is sent as one PRIVMSG's +ircord/e2ee tag.
@@ -59,11 +79,14 @@ mod trust;
 pub mod fuzz;
 #[cfg(feature = "test-vectors")]
 pub mod test_vectors;
+#[cfg(any(feature = "fuzzing", feature = "test-vectors"))]
+pub mod testing;
 
 pub use device::{
-    Accepted, Commit, CommitApplied, Conversation, Device, DeviceListChecked, DeviceRef, DmStarted,
-    GROUP_ID_LEN, GroupCreated, GroupIdBytes, GroupJoined, IdentityChange, Joined, Received,
-    RecordOpened, Resolution,
+    ADD_GRACE_MS, Accepted, AccountAnswer, Added, Admission, CERTIFIED_KEEP_MS, Commit,
+    CommitApplied, Conversation, Device, DeviceRef, DmStarted, Fetched, GROUP_ID_LEN, GroupCreated,
+    GroupIdBytes, GroupJoined, Held, HeldWhy, IdentityChange, Joined, ListRefused, ListState,
+    ListStep, REMOVE_GRACE_MS, Received, RecordOpened, Resolution, Role, Work,
 };
 pub use envelope::{
     Class, DEFAULT_TAG_BUDGET, ENVELOPE_VERSION, Envelope, MAX_TAG_VALUE_LEN, PLACEHOLDER_BODY,

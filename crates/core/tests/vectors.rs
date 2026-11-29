@@ -22,7 +22,9 @@ const ALL: &[(&str, &str)] = vectors![
     "dm",
     "passkey",
     "handoff",
-    "state-v2"
+    "state-v2",
+    "state-v3",
+    "admission"
 ];
 
 #[test]

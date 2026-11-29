@@ -15,7 +15,8 @@ the bytes it produces to the IRCord backend and to IRC, and stores the state
 blob it hands over.
 
 It covers encrypted direct messages and groups: account identity keys,
-device keys and certificates, signed device lists, MLS groups for DMs and
+device keys and certificates, signed device lists and the decision of
+which devices may join a conversation (admission), MLS groups for DMs and
 for groups of up to 32 accounts (with a title and admins inside MLS), the
 ordering rule that settles competing commits on every device alike, rejoin
 requests, the message envelope with splitting at the IRC tag budget,
@@ -80,16 +81,26 @@ const store = { load: () => state, save: (s) => { state = s; pending = saveToInd
 const device = state ? E2eeDevice.open(store) : E2eeDevice.createAccount(store, "alice");
 
 const keyPackages = device.keyPackages(10);        // publish to the key directory
-// Every call that adds key packages also takes the devices you mean to add,
-// from the device lists you checked; the directory's label is the server's
-// word, and a package of any other device throws.
-const { groupId, welcome } = device.startDm("bob", bobKeyPackages, bobDevices);
+// The account's device list: the core signs on top of the newest list it
+// checked (the directory only removes devices); upload on "publish", then
+// call again with the server's newest list. A device approved with a code
+// first anchors the list its approver handed over (anchorDeviceList); opening
+// the account record anchors the list the record carries.
+const step = device.nextDeviceList(ownDirectory, Date.now());
+
+// What the server returned about an account goes in as it arrived; the core
+// decides which devices may be added (admit), and every adding call runs it.
+const answer = { identityKey, deviceList, keyPackages: claimedPackages };
+const { groupId, welcome, admissions } = device.startDm("bob", answer, ownClaim, Date.now());
 const { tags } = device.encryptText(groupId, "hello");
 await pending;                                     // durable before the lines go out
 const received = device.receive(tagValue, accountTag);
 
 // Groups: the creator's Welcome goes to every invited account.
-const group = device.createGroup("Weekend plans", keyPackagesOfEveryone, everyonesDevices);
+const group = device.createGroup("Weekend plans", [{ account: "bob", answer }], ownClaim, Date.now());
+// On every sync: what each account's list says about this device's
+// conversations, and which of those this device acts on now.
+const { work } = device.admit("bob", bobDirectory, Date.now());
 // Each device settles an epoch from the candidate commits its backend
 // collected, in the order the IRC server stamped them.
 const { accepted, rejected } = device.applyCandidates(groupId, candidates);
@@ -111,7 +122,8 @@ const app = E2eeDevice.createFromHandoff(store, "alice", wrapOf(unlock.credentia
 ```
 
 Errors are thrown as `Error` objects with a `code`, such as
-`identity-changed` or `sender-mismatch`.
+`identity-changed`, `sender-mismatch` or `not-admitted` (with the
+`admissions` that say why each device was held back).
 
 ## Licence
 

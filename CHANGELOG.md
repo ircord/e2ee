@@ -27,14 +27,22 @@
 
 ### Fixed
 
+- The core now decides which devices may join an encrypted chat, from the
+  server's answer as it arrived (`admit`): a device list that is withheld,
+  older, another account's or invalid, a relabelled key package, and an
+  account that never published a list add nothing, and the reason for each
+  device held back is reported. The adding calls take the server's answer
+  instead of key packages and expected devices, `next_device_list`,
+  `sign_out` and `remove_unlisted` replace signing, checking and removing by
+  hand, a device added with a code or a passkey starts from the list its
+  approver or the account record hands over (`own_device_list`,
+  `anchor_device_list`; the core stamps the list into records it seals and
+  anchors it from records it opens), so a replayed list older than that is
+  refused, and `key_package_device`, `check_device_list`, `sign_device_list`
+  and `remove_devices` are gone. Device state of versions 1 to 3 opens as
+  it is.
 - The wire specification now pins how attached files are encrypted
   (AES-256-GCM, nonce first, as the web client does) and that group ids are
   written as 32 lowercase hex digits everywhere, so the web and desktop
   clients can open each other's files and use the same group logs. The core
   gains `seal_file` and `open_file`, and test vectors for both.
-- Clients can now refuse a key package that a server relabelled as another
-  device: `start_dm`, `create_group`, `add_devices` and `let_back_in` (and
-  their wasm forms) take the devices the caller means to add, from the
-  device lists it checked, and refuse a key package whose own certificate
-  names any other device; `key_package_device` names that device. Callers
-  pass the new argument.

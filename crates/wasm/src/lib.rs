@@ -5,10 +5,15 @@
 //! throws an `Error` whose `code` property names the kind of failure, for
 //! example `identity-changed` or `sender-mismatch`. The state blob is handed
 //! to the `StateStore` the page provides after every change.
+//!
+//! What a server returned about an account goes in as an `AccountAnswer`
+//! object, as it arrived: the core decides which devices may be added,
+//! removed or signed (`admit`).
 
 use ircord_e2ee::{
-    Accepted, Admin, Commit, CommitApplied, Conversation, Device, DeviceId, DeviceRef, Error,
-    GroupIdBytes, GroupSettings, IdentityChange, Payload, Received, Storage, Trust,
+    Accepted, AccountAnswer, Added, Admin, Admission, Commit, CommitApplied, Conversation, Device,
+    DeviceId, DeviceRef, Error, Fetched, GroupIdBytes, GroupSettings, Held, IdentityChange,
+    ListState, ListStep, Payload, Received, Role, Storage, Trust, Work,
 };
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
@@ -25,6 +30,18 @@ const STATE_STORE: &str = r#"
 export interface StateStore {
   load(): Uint8Array | null | undefined;
   save(state: Uint8Array): void;
+}
+
+/** What a server returned about one account, as it arrived: a key
+ * directory entry or a key package claim. `null` or `undefined` in its
+ * place means the server did not answer. The server's device labels are
+ * not passed: each device is the one its own certificate names. */
+export interface AccountAnswer {
+  identityKey?: Uint8Array | null;
+  deviceList?: Uint8Array | null;
+  keyPackages?: Uint8Array[];
+  /** This account only: the device certificates its directory shows. */
+  certificates?: Uint8Array[];
 }
 "#;
 
@@ -94,9 +111,13 @@ fn to_js(e: Error) -> JsValue {
         Error::Mls(_) => "mls",
         Error::Storage(_) => "storage",
         Error::Random => "random",
+        Error::NotAdmitted(_) => "not-admitted",
         _ => "error",
     };
     let err = js_error(code, &e.to_string());
+    if let Error::NotAdmitted(admissions) = &e {
+        let _ = Reflect::set(&err, &"admissions".into(), &admission_list(admissions));
+    }
     if let Error::IdentityChanged {
         account,
         pinned,
@@ -166,17 +187,16 @@ fn commit(c: &Commit) -> JsValue {
         .done()
 }
 
+fn identity_change(c: &IdentityChange) -> JsValue {
+    Obj::new()
+        .set("account", c.account.as_str())
+        .set("pinned", bytes(&c.pinned))
+        .set("presented", bytes(&c.presented))
+        .done()
+}
+
 fn identity_changes(cs: &[IdentityChange]) -> JsValue {
-    cs.iter()
-        .map(|c| {
-            Obj::new()
-                .set("account", c.account.as_str())
-                .set("pinned", bytes(&c.pinned))
-                .set("presented", bytes(&c.presented))
-                .done()
-        })
-        .collect::<Array>()
-        .into()
+    cs.iter().map(identity_change).collect::<Array>().into()
 }
 
 fn admin(a: &Admin) -> JsValue {
@@ -231,22 +251,143 @@ fn strings(list: &Array) -> Result<Vec<String>, JsValue> {
         .collect()
 }
 
-fn device_ref_list(devices: &Array) -> Result<Vec<DeviceRef>, JsValue> {
-    devices
-        .iter()
-        .map(|d| {
-            let field = |k: &str| {
-                Reflect::get(&d, &k.into())
-                    .ok()
-                    .and_then(|v| v.as_string())
-                    .ok_or_else(|| js_error("malformed", "expected { account, deviceId }"))
-            };
-            Ok(DeviceRef {
-                account: field("account")?,
-                device_id: DeviceId::from_hex(&field("deviceId")?).map_err(to_js)?,
-            })
+fn ms(now_ms: f64) -> Result<u64, JsValue> {
+    if now_ms.is_finite() && now_ms >= 0.0 {
+        Ok(now_ms as u64)
+    } else {
+        Err(js_error(
+            "malformed",
+            "nowMs must be a time in milliseconds",
+        ))
+    }
+}
+
+/// An `AccountAnswer` object, or `null`/`undefined` for no answer.
+fn answer(v: &JsValue) -> Result<Fetched, JsValue> {
+    if v.is_null() || v.is_undefined() {
+        return Ok(None);
+    }
+    if !v.is_object() {
+        return Err(js_error("malformed", "an answer is an object or null"));
+    }
+    let get = |k: &str| Reflect::get(v, &k.into()).unwrap_or(JsValue::UNDEFINED);
+    let one = |k: &str| -> Result<Option<Vec<u8>>, JsValue> {
+        let x = get(k);
+        if x.is_null() || x.is_undefined() {
+            return Ok(None);
+        }
+        x.dyn_into::<Uint8Array>()
+            .map(|a| Some(a.to_vec()))
+            .map_err(|_| js_error("malformed", &format!("{k} must be a Uint8Array")))
+    };
+    let many = |k: &str| -> Result<Vec<Vec<u8>>, JsValue> {
+        let x = get(k);
+        if x.is_null() || x.is_undefined() {
+            return Ok(Vec::new());
+        }
+        byte_list(
+            &x.dyn_into::<Array>()
+                .map_err(|_| js_error("malformed", &format!("{k} must be an array")))?,
+        )
+    };
+    Ok(Some(AccountAnswer {
+        identity_key: one("identityKey")?,
+        device_list: one("deviceList")?,
+        key_packages: many("keyPackages")?,
+        certificates: many("certificates")?,
+    }))
+}
+
+/// `[{ account, answer }]`.
+fn answers(list: &Array) -> Result<Vec<(String, Fetched)>, JsValue> {
+    list.iter()
+        .map(|item| {
+            let account = Reflect::get(&item, &"account".into())
+                .ok()
+                .and_then(|v| v.as_string())
+                .ok_or_else(|| js_error("malformed", "expected [{ account, answer }]"))?;
+            let a = Reflect::get(&item, &"answer".into()).unwrap_or(JsValue::UNDEFINED);
+            Ok((account, answer(&a)?))
         })
         .collect()
+}
+
+fn ids(ids: &[DeviceId]) -> JsValue {
+    ids.iter()
+        .map(|d| JsValue::from(d.to_hex()))
+        .collect::<Array>()
+        .into()
+}
+
+fn list_state(state: &ListState) -> JsValue {
+    match state {
+        ListState::Checked { counter } => Obj::new()
+            .set("state", "checked")
+            .set("counter", *counter as f64),
+        ListState::NeverPublished => Obj::new().set("state", "never-published"),
+        ListState::Refused(r) => Obj::new().set("state", "refused").set("reason", r.as_str()),
+    }
+    .done()
+}
+
+fn held(h: &Held) -> JsValue {
+    Obj::new()
+        .set(
+            "device",
+            h.device
+                .as_ref()
+                .map(device_ref)
+                .unwrap_or(JsValue::UNDEFINED),
+        )
+        .set("why", h.why.as_str())
+        .done()
+}
+
+fn work(w: &Work) -> JsValue {
+    let role = match w.role {
+        Role::Own => "own",
+        Role::Peer => "peer",
+        Role::Admin => "admin",
+        Role::Member => "member",
+    };
+    Obj::new()
+        .set("groupId", w.group_id.to_hex())
+        .set("add", ids(&w.add))
+        .set("remove", device_refs(&w.remove))
+        .set("role", role)
+        .set("addDue", w.add_due)
+        .set("removeDue", w.remove_due)
+        .done()
+}
+
+fn admission(a: &Admission) -> JsValue {
+    Obj::new()
+        .set("account", a.account.as_str())
+        .set("list", list_state(&a.list))
+        .set(
+            "identityChange",
+            a.identity_change
+                .as_ref()
+                .map(identity_change)
+                .unwrap_or(JsValue::UNDEFINED),
+        )
+        .set("devices", ids(&a.devices))
+        .set("ready", ids(&a.ready))
+        .set("held", a.held.iter().map(held).collect::<Array>())
+        .set("work", a.work.iter().map(work).collect::<Array>())
+        .done()
+}
+
+fn admission_list(admissions: &[Admission]) -> JsValue {
+    admissions.iter().map(admission).collect::<Array>().into()
+}
+
+/// A commit, with the devices it adds and the admissions behind it.
+fn added(a: &Added) -> JsValue {
+    let out = commit(&a.commit);
+    let _ = Reflect::set(&out, &"added".into(), &device_refs(&a.added));
+    let _ = Reflect::set(&out, &"admissions".into(), &admission_list(&a.admissions));
+    out
 }
 
 /// One device: its keys, trust store and groups.
@@ -363,10 +504,12 @@ impl E2eeDevice {
             .map_err(to_js)
     }
 
+    /// Certifies another device of this account, and remembers it for the
+    /// lists this device signs during the next day. Needs the identity key.
     #[wasm_bindgen(js_name = certifyDevice)]
-    pub fn certify_device(&self, request: &[u8]) -> Result<Vec<u8>, JsValue> {
+    pub fn certify_device(&mut self, request: &[u8], now_ms: f64) -> Result<Vec<u8>, JsValue> {
         self.inner
-            .certify_device(request)
+            .certify_device(request, ms(now_ms)?)
             .map(|c| c.to_bytes())
             .map_err(to_js)
     }
@@ -435,13 +578,16 @@ impl E2eeDevice {
         self.inner.seal_account_record(json).map_err(to_js)
     }
 
-    /// Opens the account record. Returns `{ counter, json }`.
+    /// Opens the account record, and anchors the list it carries. Returns
+    /// `{ counter, json, listStale }`; seal the record again when
+    /// `listStale` is set.
     #[wasm_bindgen(js_name = openAccountRecord)]
     pub fn open_account_record(&mut self, record: &[u8]) -> Result<JsValue, JsValue> {
         let r = self.inner.open_account_record(record).map_err(to_js)?;
         Ok(Obj::new()
             .set("counter", r.counter as f64)
             .set("json", r.json.as_str())
+            .set("listStale", r.list_stale)
             .done())
     }
 
@@ -521,25 +667,48 @@ impl E2eeDevice {
             .done())
     }
 
-    /// Starts a DM with the devices of `keyPackages`, each of which must be
-    /// one of `expected` (`[{ account, deviceId }]`, from the device lists
-    /// you checked), or throws `membership`.
+    /// Which devices of `account` may be in this device's conversations,
+    /// from the server's `answer` about it. Records a list that checks.
+    /// Returns `{ account, list: { state, counter?, reason? },
+    /// identityChange?, devices, ready, held: [{ device?, why }], work:
+    /// [{ groupId, add, remove, role, addDue, removeDue }] }`; for each due
+    /// `work` item, claim and call `addDevices`, or call `removeUnlisted`.
+    pub fn admit(
+        &mut self,
+        account: &str,
+        answer: JsValue,
+        now_ms: f64,
+    ) -> Result<JsValue, JsValue> {
+        let a = self::answer(&answer)?;
+        Ok(admission(
+            &self.inner.admit(account, &a, ms(now_ms)?).map_err(to_js)?,
+        ))
+    }
+
+    /// Starts a DM from the server's answers about the peer and about this
+    /// account. Throws `not-admitted` (with `admissions`) when no device of
+    /// the peer may be added. Returns `{ groupId, peer, commit, welcome,
+    /// groupInfo, added, admissions }`.
     #[wasm_bindgen(js_name = startDm)]
     pub fn start_dm(
         &mut self,
         peer: &str,
-        key_packages: &Array,
-        expected: &Array,
+        theirs: JsValue,
+        own: JsValue,
+        now_ms: f64,
     ) -> Result<JsValue, JsValue> {
-        let kps = byte_list(key_packages)?;
-        let expected = device_ref_list(expected)?;
-        let s = self.inner.start_dm(peer, &kps, &expected).map_err(to_js)?;
+        let s = self
+            .inner
+            .start_dm(peer, &answer(&theirs)?, &answer(&own)?, ms(now_ms)?)
+            .map_err(to_js)?;
         Ok(Obj::new()
             .set("groupId", s.group_id.to_hex())
             .set("peer", s.peer.as_str())
             .set("commit", bytes(&s.commit))
             .set("welcome", bytes(&s.welcome))
             .set("groupInfo", opt_bytes(s.group_info.as_deref()))
+            .set("added", device_refs(&s.added))
+            .set("admissions", admission_list(&s.admissions))
             .done())
     }
 
@@ -646,41 +815,34 @@ impl E2eeDevice {
         )
     }
 
-    /// `{ account, deviceId }` of the device a key package belongs to, as
-    /// its own certificate names it, after the leaf check. Compare it with
-    /// the device list you checked, never trust the directory's label.
-    #[wasm_bindgen(js_name = keyPackageDevice)]
-    pub fn key_package_device(&self, key_package: &[u8]) -> Result<JsValue, JsValue> {
-        Ok(device_ref(
-            &self.inner.key_package_device(key_package).map_err(to_js)?,
-        ))
-    }
-
-    /// Adds the devices of `keyPackages`, each of which must be one of
-    /// `expected` (`[{ account, deviceId }]`, from the device lists you
-    /// checked), or throws `membership` and adds nothing.
+    /// Adds devices from the server's answers about their accounts,
+    /// `[{ account, answer }]`: every device `admit` lets in that the
+    /// conversation lacks. Throws `not-admitted` when there is nothing to
+    /// add. Returns the commit with `added` and `admissions`.
     #[wasm_bindgen(js_name = addDevices)]
     pub fn add_devices(
         &mut self,
         group_id: &str,
-        key_packages: &Array,
-        expected: &Array,
+        answers: &Array,
+        now_ms: f64,
     ) -> Result<JsValue, JsValue> {
         let g = GroupIdBytes::from_hex(group_id).map_err(to_js)?;
-        let kps = byte_list(key_packages)?;
-        let expected = device_ref_list(expected)?;
-        Ok(commit(
-            &self.inner.add_devices(&g, &kps, &expected).map_err(to_js)?,
+        let answers = self::answers(answers)?;
+        Ok(added(
+            &self
+                .inner
+                .add_devices(&g, &answers, ms(now_ms)?)
+                .map_err(to_js)?,
         ))
     }
 
-    /// Removes devices given as `[{ account, deviceId }]`.
-    #[wasm_bindgen(js_name = removeDevices)]
-    pub fn remove_devices(&mut self, group_id: &str, devices: &Array) -> Result<JsValue, JsValue> {
+    /// Removes the devices of `account` that its newest checked list no
+    /// longer names.
+    #[wasm_bindgen(js_name = removeUnlisted)]
+    pub fn remove_unlisted(&mut self, group_id: &str, account: &str) -> Result<JsValue, JsValue> {
         let g = GroupIdBytes::from_hex(group_id).map_err(to_js)?;
-        let refs = device_ref_list(devices)?;
         Ok(commit(
-            &self.inner.remove_devices(&g, &refs).map_err(to_js)?,
+            &self.inner.remove_unlisted(&g, account).map_err(to_js)?,
         ))
     }
 
@@ -735,28 +897,32 @@ impl E2eeDevice {
             .collect())
     }
 
-    /// Starts a group with the devices of `keyPackages`, each of which must
-    /// be one of `expected` (`[{ account, deviceId }]`), or throws
-    /// `membership`. Returns `{ groupId, settings, members, welcome }`; the
-    /// Welcome goes to every added account.
+    /// Starts a group with the people picked, from the server's answer
+    /// about each (`[{ account, answer }]`) and about this account. A
+    /// person with nothing ready is left out and reported in `admissions`;
+    /// throws `not-admitted` when no one is ready. Returns `{ groupId,
+    /// settings, members, welcome, added, admissions }`; the Welcome goes
+    /// to every added account.
     #[wasm_bindgen(js_name = createGroup)]
     pub fn create_group(
         &mut self,
         title: &str,
-        key_packages: &Array,
-        expected: &Array,
+        people: &Array,
+        own: JsValue,
+        now_ms: f64,
     ) -> Result<JsValue, JsValue> {
-        let kps = byte_list(key_packages)?;
-        let expected = device_ref_list(expected)?;
+        let people = answers(people)?;
         let c = self
             .inner
-            .create_group(title, &kps, &expected)
+            .create_group(title, &people, &answer(&own)?, ms(now_ms)?)
             .map_err(to_js)?;
         Ok(Obj::new()
             .set("groupId", c.group_id.to_hex())
             .set("settings", settings(&c.settings))
             .set("members", device_refs(&c.members))
             .set("welcome", bytes(&c.welcome))
+            .set("added", device_refs(&c.added))
+            .set("admissions", admission_list(&c.admissions))
             .done())
     }
 
@@ -822,25 +988,22 @@ impl E2eeDevice {
         ))
     }
 
-    /// Removes an account's devices and adds its new ones in one commit:
-    /// letting a person who started fresh back in. Needs an admin. Each key
-    /// package must be of one of `expected` (`[{ account, deviceId }]`), or
-    /// it throws `membership`.
+    /// Removes an account's devices and adds the ones `admit` lets in from
+    /// the server's answer, in one commit: letting a person who started
+    /// fresh back in. Needs an admin, who accepted the identity change.
     #[wasm_bindgen(js_name = letBackIn)]
     pub fn let_back_in(
         &mut self,
         group_id: &str,
         account: &str,
-        key_packages: &Array,
-        expected: &Array,
+        answer: JsValue,
+        now_ms: f64,
     ) -> Result<JsValue, JsValue> {
         let g = self::group_id(group_id)?;
-        let kps = byte_list(key_packages)?;
-        let expected = device_ref_list(expected)?;
-        Ok(commit(
+        Ok(added(
             &self
                 .inner
-                .let_back_in(&g, account, &kps, &expected)
+                .let_back_in(&g, account, &self::answer(&answer)?, ms(now_ms)?)
                 .map_err(to_js)?,
         ))
     }
@@ -946,49 +1109,54 @@ impl E2eeDevice {
         ))
     }
 
-    /// Signs this account's device list from device ids in hex. Needs the
-    /// identity key. Changes nothing on this device: after the server
-    /// accepts the list, check the list it keeps (`checkDeviceList`); when
-    /// the server refuses it, read and check the server's list and sign
-    /// again on top of it. A device the newest list no longer names was
-    /// signed out and signs no list (`docs/wire.md` 3.3).
-    #[wasm_bindgen(js_name = signDeviceList)]
-    pub fn sign_device_list(&self, device_ids: &Array) -> Result<Vec<u8>, JsValue> {
-        let ids = strings(device_ids)?
-            .iter()
-            .map(|s| DeviceId::from_hex(s).map_err(to_js))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.inner.sign_device_list(&ids).map_err(to_js)
+    /// What to do about this account's device list, from the server's
+    /// answer about this account (its directory: list and certificates).
+    /// Returns `{ step: "publish", list, counter }` (upload it; on a refused
+    /// counter read again and call again), `{ step: "current" }`, `{ step:
+    /// "signed-out" }`, `{ step: "held", reason }` or `{ step: "not-yet" }`.
+    #[wasm_bindgen(js_name = nextDeviceList)]
+    pub fn next_device_list(&mut self, own: JsValue, now_ms: f64) -> Result<JsValue, JsValue> {
+        let step = self
+            .inner
+            .next_device_list(&answer(&own)?, ms(now_ms)?)
+            .map_err(to_js)?;
+        Ok(match step {
+            ListStep::Publish { list, counter } => Obj::new()
+                .set("step", "publish")
+                .set("list", bytes(&list))
+                .set("counter", counter as f64),
+            ListStep::Current => Obj::new().set("step", "current"),
+            ListStep::SignedOut => Obj::new().set("step", "signed-out"),
+            ListStep::Held(r) => Obj::new().set("step", "held").set("reason", r.as_str()),
+            ListStep::NotYet => Obj::new().set("step", "not-yet"),
+        }
+        .done())
     }
 
-    /// Checks a signed device list. Returns `{ account, counter, devices,
-    /// stale: [{ groupId, device }] }`.
-    #[wasm_bindgen(js_name = checkDeviceList)]
-    pub fn check_device_list(&mut self, list: &[u8]) -> Result<JsValue, JsValue> {
-        let c = self.inner.check_device_list(list).map_err(to_js)?;
-        Ok(Obj::new()
-            .set("account", c.account.as_str())
-            .set("counter", c.counter as f64)
-            .set(
-                "devices",
-                c.devices
-                    .iter()
-                    .map(|d| JsValue::from(d.to_hex()))
-                    .collect::<Array>(),
-            )
-            .set(
-                "stale",
-                c.stale
-                    .iter()
-                    .map(|(g, d)| {
-                        Obj::new()
-                            .set("groupId", g.to_hex())
-                            .set("device", device_ref(d))
-                            .done()
-                    })
-                    .collect::<Array>(),
-            )
-            .done())
+    /// The newest list of this account this device checked, as it
+    /// arrived: the `deviceList` an approver puts in the code handover and
+    /// a device that holds the identity key puts in the account record.
+    #[wasm_bindgen(getter, js_name = ownDeviceList)]
+    pub fn own_device_list(&self) -> Option<Vec<u8>> {
+        self.inner.own_device_list().map(<[u8]>::to_vec)
+    }
+
+    /// Records the list an approver handed over, or the account record
+    /// carried, verified under this account's identity key. Call it after
+    /// the certificate and before the first `nextDeviceList` or `admit` of
+    /// this account; until then a list that leaves this device out is
+    /// refused as `unanchored`.
+    #[wasm_bindgen(js_name = anchorDeviceList)]
+    pub fn anchor_device_list(&mut self, list: &[u8]) -> Result<(), JsValue> {
+        self.inner.anchor_device_list(list).map_err(to_js)
+    }
+
+    /// The person signed out a device of this account here (hex id): the
+    /// lists this device signs leave it out.
+    #[wasm_bindgen(js_name = signOut)]
+    pub fn sign_out(&mut self, device_id: &str) -> Result<(), JsValue> {
+        let id = DeviceId::from_hex(device_id).map_err(to_js)?;
+        self.inner.sign_out(id).map_err(to_js)
     }
 }
 

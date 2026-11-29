@@ -1,31 +1,53 @@
 //! Direct message state tests: the scenarios from the proposal's test plan.
 
+use ircord_e2ee::testing::{Directory, NOW};
 use ircord_e2ee::*;
 
 type Dev = Device<MemoryStorage>;
 
-fn account(name: &str) -> Dev {
-    Device::create_account(MemoryStorage::new(), name).unwrap()
+/// A new account's first device, published to `dir` with its first list.
+fn account(dir: &mut Directory, name: &str) -> Dev {
+    let mut d = Device::create_account(MemoryStorage::new(), name).unwrap();
+    dir.register(&d);
+    dir.publish(&mut d, NOW);
+    d
 }
 
-/// The devices a caller expects key packages of.
-fn devices(ds: &[&Dev]) -> Vec<DeviceRef> {
-    ds.iter().map(|d| d.device_ref()).collect()
-}
-
-/// `d` as the one device a caller expects a key package of.
-fn only(d: &Dev) -> Vec<DeviceRef> {
-    devices(&[d])
-}
-
-/// A second device of `first`'s account, certified by `first`.
-fn second_device(first: &Dev) -> Dev {
+/// A second device of `first`'s account, certified by `first`, and the
+/// list `first` signs with it.
+fn second_device(dir: &mut Directory, first: &mut Dev) -> Dev {
     let mut d = Device::create_device(MemoryStorage::new(), first.account()).unwrap();
     let cert = first
-        .certify_device(&d.certificate_request().unwrap().to_bytes())
+        .certify_device(&d.certificate_request().unwrap().to_bytes(), NOW)
         .unwrap();
     d.install_certificate(&cert.to_bytes()).unwrap();
+    dir.register(&d);
+    dir.publish(first, NOW);
     d
+}
+
+/// The person signs `device` out on `on`: it is deleted on the server and
+/// left out of the account's next list.
+fn sign_out(dir: &mut Directory, on: &mut Dev, device: DeviceId) {
+    on.sign_out(device).unwrap();
+    dir.delete(on.account(), device);
+    assert!(matches!(dir.publish(on, NOW), ListStep::Publish { .. }));
+}
+
+/// A claim of one key package of each device.
+fn claim(dir: &Directory, ds: &mut [&mut Dev]) -> Fetched {
+    let account = ds[0].account().to_owned();
+    let kps = ds.iter_mut().map(|d| kp(d)).collect();
+    dir.claim(&account, kps)
+}
+
+fn kp(d: &mut Dev) -> Vec<u8> {
+    d.key_packages(1).unwrap().remove(0)
+}
+
+/// One answer per account, for `add_devices`.
+fn answers(dir: &Directory, ds: &mut [&mut Dev]) -> Vec<(String, Fetched)> {
+    vec![(ds[0].account().to_owned(), claim(dir, ds))]
 }
 
 fn text(p: &Received) -> &str {
@@ -50,16 +72,24 @@ fn recv(to: &mut Dev, tag: &str, account: &str) -> String {
     text(&to.receive(tag, account).unwrap()).to_owned()
 }
 
-/// Alice and Bob, one device each, in a DM.
-fn pair() -> (Dev, Dev, GroupIdBytes) {
-    let mut alice = account("alice");
-    let mut bob = account("bob");
-    let kps = bob.key_packages(1).unwrap();
-    let started = alice.start_dm("bob", &kps, &only(&bob)).unwrap();
+/// Alice and Bob, one device each, in a DM, and their directory.
+fn pair_in() -> (Directory, Dev, Dev, GroupIdBytes) {
+    let mut dir = Directory::new();
+    let mut alice = account(&mut dir, "alice");
+    let mut bob = account(&mut dir, "bob");
+    let started = alice
+        .start_dm("bob", &claim(&dir, &mut [&mut bob]), &None, NOW)
+        .unwrap();
+    assert_eq!(started.added, vec![bob.device_ref()]);
     let joined = bob.join_dm(&started.welcome).unwrap();
     assert_eq!(joined.group_id, started.group_id);
     assert_eq!(joined.peer, "alice");
-    (alice, bob, started.group_id)
+    (dir, alice, bob, started.group_id)
+}
+
+fn pair() -> (Dev, Dev, GroupIdBytes) {
+    let (_, alice, bob, g) = pair_in();
+    (alice, bob, g)
 }
 
 #[test]
@@ -112,16 +142,20 @@ fn auxiliary_events_use_class_a() {
 
 #[test]
 fn several_devices_per_account() {
-    let mut alice = account("alice");
-    let mut alice2 = second_device(&alice);
-    let mut bob = account("bob");
-    let mut bob2 = second_device(&bob);
-    let mut kps = bob.key_packages(1).unwrap();
-    kps.extend(bob2.key_packages(1).unwrap());
-    kps.extend(alice2.key_packages(1).unwrap());
+    let mut dir = Directory::new();
+    let mut alice = account(&mut dir, "alice");
+    let mut alice2 = second_device(&mut dir, &mut alice);
+    let mut bob = account(&mut dir, "bob");
+    let mut bob2 = second_device(&mut dir, &mut bob);
     let started = alice
-        .start_dm("bob", &kps, &devices(&[&bob, &bob2, &alice2]))
+        .start_dm(
+            "bob",
+            &claim(&dir, &mut [&mut bob, &mut bob2]),
+            &claim(&dir, &mut [&mut alice2]),
+            NOW,
+        )
         .unwrap();
+    assert_eq!(started.added.len(), 3);
     for d in [&mut alice2, &mut bob, &mut bob2] {
         d.join_dm(&started.welcome).unwrap();
     }
@@ -223,10 +257,13 @@ fn a_full_line_of_text_fits_one_tag() {
 
 #[test]
 fn adding_and_removing_a_device() {
-    let (mut alice, mut bob, g) = pair();
-    let mut bob2 = second_device(&bob);
-    let kp = bob2.key_packages(1).unwrap();
-    let commit = alice.add_devices(&g, &kp, &only(&bob2)).unwrap();
+    let (mut dir, mut alice, mut bob, g) = pair_in();
+    let mut bob2 = second_device(&mut dir, &mut bob);
+    let added = alice
+        .add_devices(&g, &answers(&dir, &mut [&mut bob2]), NOW)
+        .unwrap();
+    assert_eq!(added.added, vec![bob2.device_ref()]);
+    let commit = added.commit;
     assert_eq!(commit.epoch, 1);
     alice.confirm_commit(&g).unwrap();
     let applied = bob.process_commit(&commit.commit).unwrap();
@@ -238,14 +275,10 @@ fn adding_and_removing_a_device() {
     assert_eq!(recv(&mut bob, &tags[0], "alice"), "to all three");
     assert_eq!(recv(&mut bob2, &tags[0], "alice"), "to all three");
 
-    // Bob signs out his second device.
-    let target = DeviceRef {
-        account: "bob".into(),
-        device_id: bob2.device_id(),
-    };
-    let commit = bob
-        .remove_devices(&g, std::slice::from_ref(&target))
-        .unwrap();
+    // Bob signs out his second device, and removes what his list dropped.
+    let target = bob2.device_ref();
+    sign_out(&mut dir, &mut bob, bob2.device_id());
+    let commit = bob.remove_unlisted(&g, "bob").unwrap();
     bob.confirm_commit(&g).unwrap();
     let applied = alice.process_commit(&commit.commit).unwrap();
     assert_eq!(applied.removed, vec![target]);
@@ -301,13 +334,12 @@ fn messages_crossing_an_epoch_still_decrypt() {
 
 #[test]
 fn an_offline_device_catches_up_in_order() {
-    let mut alice = account("alice");
-    let mut bob = account("bob");
-    let mut bob2 = second_device(&bob);
-    let mut kps = bob.key_packages(1).unwrap();
-    kps.extend(bob2.key_packages(1).unwrap());
+    let mut dir = Directory::new();
+    let mut alice = account(&mut dir, "alice");
+    let mut bob = account(&mut dir, "bob");
+    let mut bob2 = second_device(&mut dir, &mut bob);
     let started = alice
-        .start_dm("bob", &kps, &devices(&[&bob, &bob2]))
+        .start_dm("bob", &claim(&dir, &mut [&mut bob, &mut bob2]), &None, NOW)
         .unwrap();
     let g = started.group_id.clone();
     bob.join_dm(&started.welcome).unwrap();
@@ -338,100 +370,128 @@ fn an_offline_device_catches_up_in_order() {
 
 #[test]
 fn a_device_from_another_identity_is_rejected() {
-    let (mut alice, _bob, g) = pair();
-    // Someone with a different identity key claims to be bob.
-    let mut fake_bob = account("bob");
-    let kp = fake_bob.key_packages(1).unwrap();
+    let (dir, mut alice, mut bob, g) = pair_in();
+    // Someone with a different identity key claims to be bob, with a
+    // directory of their own.
+    let mut elsewhere = Directory::new();
+    let mut fake_bob = account(&mut elsewhere, "bob");
+    let fake = elsewhere.claim("bob", vec![kp(&mut fake_bob)]);
     assert!(matches!(
-        alice.add_devices(&g, &kp, &only(&fake_bob)),
+        alice.add_devices(&g, &[("bob".into(), fake.clone())], NOW),
         Err(Error::IdentityChanged { .. })
     ));
     assert!(matches!(
-        alice.start_dm("bob", &kp, &only(&fake_bob)),
+        alice.start_dm("bob", &fake, &None, NOW),
         Err(Error::IdentityChanged { .. })
     ));
+    // In bob's own answer, the stranger's package holds back only itself.
+    let mixed = dir.claim("bob", vec![kp(&mut fake_bob), kp(&mut bob)]);
+    let started = alice.start_dm("bob", &mixed, &None, NOW).unwrap();
+    assert_eq!(started.added, vec![bob.device_ref()]);
+    assert_eq!(
+        started.admissions[0].held,
+        vec![Held {
+            device: Some(fake_bob.device_ref()),
+            why: HeldWhy::IdentityChanged,
+        }]
+    );
 }
 
-/// The key directory's label for a key package is the server's word. A
-/// server that hands over the package of bob's signed-out device as his
-/// newly listed one does not get the signed-out device back in.
+/// The key directory's label for a key package is the server's word, and
+/// never reaches the core. A server that hands over the package of bob's
+/// signed-out device does not get it back in.
 #[test]
-fn a_key_package_relabelled_as_another_device_is_refused() {
-    let (mut alice, bob, g) = pair();
-    let mut bob2 = second_device(&bob);
-    let mut signed_out = second_device(&bob);
-    let listed = only(&bob2);
-    let relabelled = signed_out.key_packages(1).unwrap();
+fn the_key_package_of_a_signed_out_device_is_held_back() {
+    let (mut dir, mut alice, mut bob, g) = pair_in();
+    let mut bob2 = second_device(&mut dir, &mut bob);
+    let mut signed_out = second_device(&mut dir, &mut bob);
+    sign_out(&mut dir, &mut bob, signed_out.device_id());
     let epoch = alice.epoch(&g).unwrap();
 
+    let stale = dir.claim("bob", vec![kp(&mut signed_out)]);
+    let Err(Error::NotAdmitted(admissions)) = alice.add_devices(&g, &[("bob".into(), stale)], NOW)
+    else {
+        panic!("a signed-out device was added")
+    };
     assert_eq!(
-        alice.key_package_device(&relabelled[0]).unwrap(),
-        only(&signed_out).remove(0)
+        admissions[0].held[0],
+        Held {
+            device: Some(signed_out.device_ref()),
+            why: HeldWhy::NotListed,
+        }
     );
-    assert!(matches!(
-        alice.add_devices(&g, &relabelled, &listed),
-        Err(Error::Membership(_))
-    ));
-    // One stray package refuses the whole call.
-    let both = vec![
-        bob2.key_packages(1).unwrap().remove(0),
-        relabelled[0].clone(),
-    ];
-    assert!(matches!(
-        alice.add_devices(&g, &both, &listed),
-        Err(Error::Membership(_))
-    ));
     assert_eq!(alice.epoch(&g).unwrap(), epoch);
 
-    // The listed device's own package goes in.
-    let real = bob2.key_packages(1).unwrap();
-    assert_eq!(alice.key_package_device(&real[0]).unwrap(), listed[0]);
-    let commit = alice.add_devices(&g, &real, &listed).unwrap();
+    // Next to the listed device's own package, it holds back only itself.
+    let both = dir.claim("bob", vec![kp(&mut signed_out), kp(&mut bob2)]);
+    let added = alice.add_devices(&g, &[("bob".into(), both)], NOW).unwrap();
+    assert_eq!(added.added, vec![bob2.device_ref()]);
     alice.confirm_commit(&g).unwrap();
-    bob2.join_dm(commit.welcome.as_ref().unwrap()).unwrap();
+    bob2.join_dm(added.commit.welcome.as_ref().unwrap())
+        .unwrap();
     let tags = send(&mut alice, &g, "hi bob's phone");
     assert_eq!(recv(&mut bob2, &tags[0], "alice"), "hi bob's phone");
+    assert!(
+        !alice
+            .members(&g)
+            .unwrap()
+            .contains(&signed_out.device_ref())
+    );
 }
 
-/// Starting a DM takes the devices the caller means to add, too: the
-/// package of a signed-out device of bob's, labelled as his listed one,
-/// starts nothing.
+/// Starting a DM with only a signed-out device's package starts nothing,
+/// and pins nothing.
 #[test]
-fn a_dm_does_not_start_with_a_relabelled_key_package() {
-    let mut alice = account("alice");
-    let mut bob = account("bob");
-    let mut signed_out = second_device(&bob);
-    let relabelled = signed_out.key_packages(1).unwrap();
+fn a_dm_does_not_start_with_a_signed_out_device() {
+    let mut dir = Directory::new();
+    let mut alice = account(&mut dir, "alice");
+    let mut bob = account(&mut dir, "bob");
+    let mut signed_out = second_device(&mut dir, &mut bob);
+    sign_out(&mut dir, &mut bob, signed_out.device_id());
     assert!(matches!(
-        alice.start_dm("bob", &relabelled, &only(&bob)),
-        Err(Error::Membership(_))
+        alice.start_dm(
+            "bob",
+            &dir.claim("bob", vec![kp(&mut signed_out)]),
+            &None,
+            NOW
+        ),
+        Err(Error::NotAdmitted(_))
     ));
     assert!(alice.groups().is_empty());
     assert!(alice.trust().get("bob").is_none());
     let started = alice
-        .start_dm("bob", &bob.key_packages(1).unwrap(), &only(&bob))
+        .start_dm("bob", &claim(&dir, &mut [&mut bob]), &None, NOW)
         .unwrap();
     bob.join_dm(&started.welcome).unwrap();
 }
 
 #[test]
-fn key_package_device_runs_the_leaf_check() {
-    let (alice, _bob, _) = pair();
-    assert!(matches!(
-        alice.key_package_device(b"not a key package"),
-        Err(Error::Malformed { .. })
-    ));
-    let mut fake_bob = account("bob");
-    assert!(matches!(
-        alice.key_package_device(&fake_bob.key_packages(1).unwrap()[0]),
-        Err(Error::IdentityChanged { .. })
-    ));
-    // A first-seen account is named, and not pinned by asking.
-    let mut carol = account("carol");
-    let r = alice
-        .key_package_device(&carol.key_packages(1).unwrap()[0])
-        .unwrap();
-    assert_eq!(r, only(&carol).remove(0));
+fn a_bad_key_package_holds_back_only_itself() {
+    let (dir, mut alice, mut bob, _) = pair_in();
+    let mut elsewhere = Directory::new();
+    let mut fake_bob = account(&mut elsewhere, "bob");
+    let mut carol = account(&mut elsewhere, "carol");
+    let answer = dir.claim(
+        "bob",
+        vec![
+            b"not a key package".to_vec(),
+            kp(&mut fake_bob),
+            kp(&mut carol),
+            kp(&mut bob),
+        ],
+    );
+    let admission = alice.admit("bob", &answer, NOW).unwrap();
+    assert_eq!(admission.ready, vec![bob.device_id()]);
+    let why: Vec<HeldWhy> = admission.held.iter().map(|h| h.why).collect();
+    assert_eq!(
+        why,
+        vec![
+            HeldWhy::Invalid,
+            HeldWhy::IdentityChanged,
+            HeldWhy::OtherAccount
+        ]
+    );
+    // An account seen only in a package is not pinned by it.
     assert!(alice.trust().get("carol").is_none());
 }
 
@@ -440,47 +500,45 @@ fn an_uncertified_device_cannot_publish_or_join() {
     let mut pending = Device::create_device(MemoryStorage::new(), "bob").unwrap();
     assert!(pending.key_packages(1).is_err());
     // A certificate for another device is refused.
-    let bob = account("bob");
+    let mut dir = Directory::new();
+    let mut bob = account(&mut dir, "bob");
     let other = Device::create_device(MemoryStorage::new(), "bob").unwrap();
     let cert = bob
-        .certify_device(&other.certificate_request().unwrap().to_bytes())
+        .certify_device(&other.certificate_request().unwrap().to_bytes(), NOW)
         .unwrap();
     assert!(pending.install_certificate(&cert.to_bytes()).is_err());
     // A device without the identity key cannot certify.
-    let bob2 = second_device(&bob);
+    let mut bob2 = second_device(&mut dir, &mut bob);
     assert!(
-        bob2.certify_device(&pending.certificate_request().unwrap().to_bytes())
+        bob2.certify_device(&pending.certificate_request().unwrap().to_bytes(), NOW)
             .is_err()
     );
 }
 
 #[test]
 fn a_third_account_cannot_enter_a_dm() {
-    let (mut alice, _bob, g) = pair();
-    let mut carol = account("carol");
-    let kp = carol.key_packages(1).unwrap();
+    let (mut dir, mut alice, mut bob, g) = pair_in();
+    let mut carol = account(&mut dir, "carol");
     assert!(matches!(
-        alice.add_devices(&g, &kp, &only(&carol)),
+        alice.add_devices(&g, &answers(&dir, &mut [&mut carol]), NOW),
         Err(Error::Membership(_))
     ));
-    let mut bob = account("bob");
-    let mut kps = bob.key_packages(1).unwrap();
-    kps.extend(carol.key_packages(1).unwrap());
-    let mut alice = account("alice");
-    assert!(matches!(
-        alice.start_dm("bob", &kps, &devices(&[&bob, &carol])),
-        Err(Error::Membership(_))
-    ));
+    // Carol's package in Bob's answer is held back, not added.
+    let answer = dir.claim("bob", vec![kp(&mut bob), kp(&mut carol)]);
+    let started = alice.start_dm("bob", &answer, &None, NOW).unwrap();
+    assert_eq!(started.added, vec![bob.device_ref()]);
+    assert_eq!(started.admissions[0].held[0].why, HeldWhy::OtherAccount);
 }
 
 #[test]
 fn starting_fresh_is_detected_and_can_be_accepted() {
     let (mut alice, _old_bob, g) = pair();
     alice.set_verified("bob", true).unwrap();
-    let mut new_bob = account("bob");
-    let kps = new_bob.key_packages(1).unwrap();
-    let Err(Error::IdentityChanged { presented, .. }) =
-        alice.start_dm("bob", &kps, &only(&new_bob))
+    // The server now holds the new identity's directory.
+    let mut dir = Directory::new();
+    let mut new_bob = account(&mut dir, "bob");
+    let answer = claim(&dir, &mut [&mut new_bob]);
+    let Err(Error::IdentityChanged { presented, .. }) = alice.start_dm("bob", &answer, &None, NOW)
     else {
         panic!("identity change not detected")
     };
@@ -492,7 +550,7 @@ fn starting_fresh_is_detected_and_can_be_accepted() {
     );
     assert!(alice.groups().is_empty());
     assert!(!alice.trust().get("bob").unwrap().verified);
-    let started = alice.start_dm("bob", &kps, &only(&new_bob)).unwrap();
+    let started = alice.start_dm("bob", &answer, &None, NOW).unwrap();
     new_bob.join_dm(&started.welcome).unwrap();
     assert_ne!(started.group_id, g);
     let tags = send(&mut alice, &started.group_id, "welcome back");
@@ -513,21 +571,20 @@ fn state_survives_a_restart() {
 
 #[test]
 fn a_key_package_is_used_once() {
-    let mut alice = account("alice");
-    let mut carol = account("carol");
-    let mut bob = account("bob");
-    let kp = bob.key_packages(1).unwrap();
-    let s1 = alice.start_dm("bob", &kp, &only(&bob)).unwrap();
-    let s2 = carol.start_dm("bob", &kp, &only(&bob)).unwrap();
+    let mut dir = Directory::new();
+    let mut alice = account(&mut dir, "alice");
+    let mut carol = account(&mut dir, "carol");
+    let mut bob = account(&mut dir, "bob");
+    let once = claim(&dir, &mut [&mut bob]);
+    let s1 = alice.start_dm("bob", &once, &None, NOW).unwrap();
+    let s2 = carol.start_dm("bob", &once, &None, NOW).unwrap();
     bob.join_dm(&s1.welcome).unwrap();
     assert!(bob.join_dm(&s2.welcome).is_err());
     // The last-resort package serves any number of joins.
-    let lr = bob.last_resort_key_package().unwrap();
-    let s3 = carol
-        .start_dm("bob", std::slice::from_ref(&lr), &only(&bob))
-        .unwrap();
-    let mut dave = account("dave");
-    let s4 = dave.start_dm("bob", &[lr], &only(&bob)).unwrap();
+    let lr = dir.claim("bob", vec![bob.last_resort_key_package().unwrap()]);
+    let s3 = carol.start_dm("bob", &lr, &None, NOW).unwrap();
+    let mut dave = account(&mut dir, "dave");
+    let s4 = dave.start_dm("bob", &lr, &None, NOW).unwrap();
     bob.join_dm(&s3.welcome).unwrap();
     bob.join_dm(&s4.welcome).unwrap();
 }
@@ -545,13 +602,12 @@ fn forgetting_a_group() {
 
 #[test]
 fn a_late_message_keeps_its_sender_after_the_slot_is_reused() {
-    let mut alice = account("alice");
-    let mut bob = account("bob");
-    let mut bob2 = second_device(&bob);
-    let mut kps = bob.key_packages(1).unwrap();
-    kps.extend(bob2.key_packages(1).unwrap());
+    let mut dir = Directory::new();
+    let mut alice = account(&mut dir, "alice");
+    let mut bob = account(&mut dir, "bob");
+    let mut bob2 = second_device(&mut dir, &mut bob);
     let started = alice
-        .start_dm("bob", &kps, &devices(&[&bob, &bob2]))
+        .start_dm("bob", &claim(&dir, &mut [&mut bob, &mut bob2]), &None, NOW)
         .unwrap();
     let g = started.group_id;
     bob.join_dm(&started.welcome).unwrap();
@@ -559,17 +615,14 @@ fn a_late_message_keeps_its_sender_after_the_slot_is_reused() {
     // bob2 sends; the line is still in flight when bob2 is removed and a new
     // device of alice takes the empty slot.
     let late = send(&mut bob2, &g, "sent before removal");
-    let target = DeviceRef {
-        account: "bob".into(),
-        device_id: bob2.device_id(),
-    };
-    alice
-        .remove_devices(&g, std::slice::from_ref(&target))
-        .unwrap();
+    let target = bob2.device_ref();
+    sign_out(&mut dir, &mut bob, bob2.device_id());
+    alice.admit("bob", &dir.entry("bob"), NOW).unwrap();
+    alice.remove_unlisted(&g, "bob").unwrap();
     alice.confirm_commit(&g).unwrap();
-    let mut alice2 = second_device(&alice);
+    let mut alice2 = second_device(&mut dir, &mut alice);
     alice
-        .add_devices(&g, &alice2.key_packages(1).unwrap(), &only(&alice2))
+        .add_devices(&g, &answers(&dir, &mut [&mut alice2]), NOW)
         .unwrap();
     alice.confirm_commit(&g).unwrap();
     // Credited under the IRC account that sent it, it reads as bob2's.

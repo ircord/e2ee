@@ -269,3 +269,18 @@ fn passkey_parsers() {
         fuzz::passkey(&rng.bytes(200));
     }
 }
+
+#[test]
+fn admission_inputs() {
+    let mut rng = XorShift(9);
+    let (list, key_package) = fuzz::admission_seeds();
+    for seed in [&list, &key_package] {
+        fuzz::admission(seed);
+        for m in mutations(seed, &mut rng, 40) {
+            fuzz::admission(&m);
+        }
+    }
+    for _ in 0..50 {
+        fuzz::admission(&rng.bytes(200));
+    }
+}

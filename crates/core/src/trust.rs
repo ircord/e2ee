@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::device::ListRefused;
 use crate::error::{Error, Result};
+use crate::identity::DeviceId;
 
 /// What this device knows about one account's identity key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,15 +17,19 @@ pub struct Pin {
     pub verified: bool,
 }
 
-/// The newest signed device list seen for an account.
+/// The newest signed device list checked for an account.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListSeen {
     pub counter: u64,
     pub digest: [u8; 32],
+    /// The devices the list names. Empty for a list recorded by state
+    /// format 2 or 3, which kept only the counter and digest: they are
+    /// filled in when the same list is checked again.
+    pub devices: Vec<DeviceId>,
 }
 
 /// The identity keys this device has pinned, by account, and the newest
-/// device list seen for each.
+/// device list checked for each.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustStore {
     pins: BTreeMap<String, Pin>,
@@ -41,6 +47,40 @@ impl From<TrustStoreV1> for TrustStore {
         Self {
             pins: v1.pins,
             lists: BTreeMap::new(),
+        }
+    }
+}
+
+/// A device list as state formats 2 and 3 kept it: no devices.
+#[derive(Deserialize)]
+struct ListSeenV2 {
+    counter: u64,
+    digest: [u8; 32],
+}
+
+/// The trust store as state formats 2 and 3 kept it.
+#[derive(Default, Deserialize)]
+pub(crate) struct TrustStoreV2 {
+    pins: BTreeMap<String, Pin>,
+    lists: BTreeMap<String, ListSeenV2>,
+}
+
+impl From<TrustStoreV2> for TrustStore {
+    fn from(v2: TrustStoreV2) -> Self {
+        Self {
+            pins: v2.pins,
+            lists: v2
+                .lists
+                .into_iter()
+                .map(|(account, l)| {
+                    let seen = ListSeen {
+                        counter: l.counter,
+                        digest: l.digest,
+                        devices: Vec::new(),
+                    };
+                    (account, seen)
+                })
+                .collect(),
         }
     }
 }
@@ -87,30 +127,44 @@ impl TrustStore {
         });
     }
 
-    /// The newest device list seen for an account.
+    /// The newest device list checked for an account.
     pub fn device_list(&self, account: &str) -> Option<&ListSeen> {
         self.lists.get(account)
     }
 
-    /// Records a device list after checking it is not older than, or
-    /// different from, one already seen with the same counter.
-    pub(crate) fn see_list(&mut self, account: &str, counter: u64, digest: [u8; 32]) -> Result<()> {
-        if let Some(seen) = self.lists.get(account) {
-            if counter < seen.counter {
-                return Err(Error::Membership(format!(
-                    "an older device list for {account}: {counter} < {}",
-                    seen.counter
-                )));
+    /// Whether a device list may follow the one recorded for the account:
+    /// not older, and not other contents under the same counter.
+    pub(crate) fn compare_list(
+        &self,
+        account: &str,
+        counter: u64,
+        digest: &[u8; 32],
+    ) -> core::result::Result<(), ListRefused> {
+        match self.lists.get(account) {
+            Some(seen) if counter < seen.counter => Err(ListRefused::Older),
+            Some(seen) if counter == seen.counter && *digest != seen.digest => {
+                Err(ListRefused::Conflicting)
             }
-            if counter == seen.counter && digest != seen.digest {
-                return Err(Error::Membership(format!(
-                    "two device lists for {account} with counter {counter}"
-                )));
-            }
+            _ => Ok(()),
         }
-        self.lists
-            .insert(account.to_owned(), ListSeen { counter, digest });
-        Ok(())
+    }
+
+    /// Records a device list that `compare_list` let through.
+    pub(crate) fn record_list(
+        &mut self,
+        account: &str,
+        counter: u64,
+        digest: [u8; 32],
+        devices: &[DeviceId],
+    ) {
+        self.lists.insert(
+            account.to_owned(),
+            ListSeen {
+                counter,
+                digest,
+                devices: devices.to_vec(),
+            },
+        );
     }
 
     /// Replaces the pin after the person acknowledged that the account
@@ -162,14 +216,62 @@ mod tests {
     #[test]
     fn device_lists_only_move_forward() {
         let mut store = TrustStore::default();
-        store.see_list("bob", 2, [1; 32]).unwrap();
-        store.see_list("bob", 2, [1; 32]).unwrap();
-        assert!(store.see_list("bob", 2, [2; 32]).is_err());
-        assert!(store.see_list("bob", 1, [3; 32]).is_err());
-        store.see_list("bob", 3, [3; 32]).unwrap();
+        let ids = [DeviceId([1; 16])];
+        assert_eq!(store.compare_list("bob", 2, &[1; 32]), Ok(()));
+        store.record_list("bob", 2, [1; 32], &ids);
+        assert_eq!(store.compare_list("bob", 2, &[1; 32]), Ok(()));
+        assert_eq!(
+            store.compare_list("bob", 2, &[2; 32]),
+            Err(ListRefused::Conflicting)
+        );
+        assert_eq!(
+            store.compare_list("bob", 1, &[3; 32]),
+            Err(ListRefused::Older)
+        );
+        store.record_list("bob", 3, [3; 32], &ids);
         assert_eq!(store.device_list("bob").unwrap().counter, 3);
+        assert_eq!(store.device_list("bob").unwrap().devices, ids);
         store.replace("bob", [9; 32]);
         assert!(store.device_list("bob").is_none());
+    }
+
+    #[test]
+    fn older_formats_keep_pins_marks_and_lists() {
+        let pin = |k: u8, verified| Pin {
+            identity_key: [k; 32],
+            verified,
+        };
+        let v1 = TrustStoreV1 {
+            pins: [("bob".to_string(), pin(1, true))].into(),
+        };
+        let store: TrustStore = v1.into();
+        assert_eq!(store.get("bob"), Some(&pin(1, true)));
+        let v2 = TrustStoreV2 {
+            pins: [
+                ("bob".to_string(), pin(1, true)),
+                ("carol".to_string(), pin(2, false)),
+            ]
+            .into(),
+            lists: [(
+                "bob".to_string(),
+                ListSeenV2 {
+                    counter: 7,
+                    digest: [3; 32],
+                },
+            )]
+            .into(),
+        };
+        let store: TrustStore = v2.into();
+        assert_eq!(store.get("bob"), Some(&pin(1, true)));
+        assert_eq!(store.get("carol"), Some(&pin(2, false)));
+        assert_eq!(
+            store.device_list("bob"),
+            Some(&ListSeen {
+                counter: 7,
+                digest: [3; 32],
+                devices: Vec::new(),
+            })
+        );
     }
 
     #[test]

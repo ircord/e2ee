@@ -21,18 +21,23 @@ use crate::payload::{Assembly, MAX_PAYLOAD_LEN, PartBuffer, PartKey, Payload};
 use crate::provider::Provider;
 use crate::security_code::SecurityCode;
 use crate::storage::Storage;
-use crate::trust::{Trust, TrustStore, TrustStoreV1};
+use crate::trust::{Trust, TrustStore, TrustStoreV1, TrustStoreV2};
 use crate::{CIPHERSUITE, GROUP_PAST_EPOCHS, MAX_PAST_EPOCHS, PADDING};
 
+mod admission;
 mod groups;
 mod passkey;
 
+pub use admission::{
+    ADD_GRACE_MS, AccountAnswer, Added, Admission, CERTIFIED_KEEP_MS, Fetched, Held, HeldWhy,
+    ListRefused, ListState, ListStep, REMOVE_GRACE_MS, Role, Work,
+};
 pub use groups::{Accepted, GroupCreated, GroupJoined, Resolution};
 pub use passkey::RecordOpened;
 
-/// Version of the state blob's layout. Formats 1 (phase 1) and 2 (groups)
-/// still open.
-const STATE_FORMAT: u32 = 3;
+/// Version of the state blob's layout. Formats 1 (phase 1), 2 (groups) and
+/// 3 (the account record counter) still open.
+const STATE_FORMAT: u32 = 4;
 
 /// Bytes a group id has. Ids are random and fixed for the life of a group.
 pub const GROUP_ID_LEN: usize = 16;
@@ -146,15 +151,45 @@ pub struct IdentityChange {
     pub presented: [u8; 32],
 }
 
-/// A signed device list, checked (`Device::check_device_list`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeviceListChecked {
-    pub account: String,
-    pub counter: u64,
-    pub devices: Vec<DeviceId>,
-    /// Devices of the account that are in one of this device's groups but
-    /// not on the list: to be removed (`docs/wire.md` 7.4.5).
-    pub stale: Vec<(GroupIdBytes, DeviceRef)>,
+/// What this device knows about its own account's device list, for
+/// `Device::next_device_list` (`docs/wire.md` 3.3).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct OwnList {
+    /// This device created the account, rather than being added to it.
+    created: bool,
+    /// A checked list of the account named this device.
+    listed: bool,
+    /// The devices this device certified, with when, in milliseconds.
+    certified: Vec<(DeviceId, u64)>,
+    /// The devices the person signed out on this device.
+    signed_out: Vec<DeviceId>,
+    /// The newest list of this account that this device checked, as it
+    /// arrived: what an approver hands over (`own_device_list`).
+    list: Option<Vec<u8>>,
+    /// The devices of the list this device signed and has not seen back:
+    /// a device that created the account signs these again rather than
+    /// read its directory a second time.
+    pending: Option<Vec<DeviceId>>,
+}
+
+impl OwnList {
+    fn new(created: bool) -> Self {
+        Self {
+            created,
+            ..Self::default()
+        }
+    }
+
+    /// For a state of format 1 to 3: a device that holds the identity key
+    /// created the account, as every released version had it, and one that
+    /// checked a list of its own account was named by it.
+    fn upgraded(account: &str, identity_seed: &Option<[u8; 32]>, trust: &TrustStore) -> Self {
+        Self {
+            created: identity_seed.is_some(),
+            listed: trust.device_list(account).is_some(),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -171,6 +206,7 @@ struct State {
     /// The highest account record counter this device has opened
     /// (`docs/wire.md` 12.4).
     record_counter: u64,
+    own: OwnList,
     mls: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -222,14 +258,16 @@ impl StateV1 {
             .into_iter()
             .map(|(id, m)| (id, GroupMeta::new(GroupKind::Dm { peer: m.peer })))
             .collect();
+        let trust: TrustStore = take(&mut self.trust).into();
         State {
             format: STATE_FORMAT,
+            own: OwnList::upgraded(&self.account, &self.identity_seed, &trust),
             account: take(&mut self.account),
             device_id: self.device_id,
             device_seed: self.device_seed,
             identity_seed: self.identity_seed,
             certificate: take(&mut self.certificate),
-            trust: take(&mut self.trust).into(),
+            trust,
             groups,
             parts: take(&mut self.parts),
             record_counter: 0,
@@ -238,8 +276,10 @@ impl StateV1 {
     }
 }
 
-/// State format 2, as the version 2 core wrote it: format 3 without the
-/// account record counter.
+/// State formats 2 and 3, as the version 2 and 3 cores wrote them: format
+/// 4 without what the device knows about its own list, and with device
+/// lists recorded without their devices. Format 2 has no account record
+/// counter.
 #[derive(Deserialize)]
 struct StateV2 {
     format: u32,
@@ -248,9 +288,25 @@ struct StateV2 {
     device_seed: [u8; 32],
     identity_seed: Option<[u8; 32]>,
     certificate: Option<Vec<u8>>,
-    trust: TrustStore,
+    trust: TrustStoreV2,
     groups: BTreeMap<Vec<u8>, GroupMeta>,
     parts: PartBuffer,
+    mls: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// State format 3: format 2 with the account record counter.
+#[derive(Deserialize)]
+struct StateV3 {
+    format: u32,
+    account: String,
+    device_id: DeviceId,
+    device_seed: [u8; 32],
+    identity_seed: Option<[u8; 32]>,
+    certificate: Option<Vec<u8>>,
+    trust: TrustStoreV2,
+    groups: BTreeMap<Vec<u8>, GroupMeta>,
+    parts: PartBuffer,
+    record_counter: u64,
     mls: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -264,11 +320,21 @@ impl Drop for StateV2 {
     }
 }
 
+impl Drop for StateV3 {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.device_seed.zeroize();
+        if let Some(seed) = self.identity_seed.as_mut() {
+            seed.zeroize();
+        }
+    }
+}
+
 impl StateV2 {
     fn upgrade(mut self) -> State {
         use core::mem::take;
-        State {
-            format: STATE_FORMAT,
+        StateV3 {
+            format: 3,
             account: take(&mut self.account),
             device_id: self.device_id,
             device_seed: self.device_seed,
@@ -278,6 +344,28 @@ impl StateV2 {
             groups: take(&mut self.groups),
             parts: take(&mut self.parts),
             record_counter: 0,
+            mls: take(&mut self.mls),
+        }
+        .upgrade()
+    }
+}
+
+impl StateV3 {
+    fn upgrade(mut self) -> State {
+        use core::mem::take;
+        let trust: TrustStore = take(&mut self.trust).into();
+        State {
+            format: STATE_FORMAT,
+            own: OwnList::upgraded(&self.account, &self.identity_seed, &trust),
+            account: take(&mut self.account),
+            device_id: self.device_id,
+            device_seed: self.device_seed,
+            identity_seed: self.identity_seed,
+            certificate: take(&mut self.certificate),
+            trust,
+            groups: take(&mut self.groups),
+            parts: take(&mut self.parts),
+            record_counter: self.record_counter,
             mls: take(&mut self.mls),
         }
     }
@@ -294,6 +382,10 @@ pub struct DmStarted {
     pub welcome: Vec<u8>,
     /// The group info after the commit, for the group log.
     pub group_info: Option<Vec<u8>>,
+    /// The devices the commit added, as their certificates name them.
+    pub added: Vec<DeviceRef>,
+    /// The peer's admission, then this account's.
+    pub admissions: Vec<Admission>,
 }
 
 /// A group this device joined from a Welcome.
@@ -369,6 +461,10 @@ pub struct Device<S: Storage> {
     certificate: Option<DeviceCertificate>,
     saved: Vec<u8>,
     tag_budget: usize,
+    /// When each gap that `admit` reports was first seen, in milliseconds:
+    /// a device a conversation lacks, or one it holds that its account's
+    /// list dropped. Kept in memory only.
+    gaps: BTreeMap<admission::Gap, u64>,
     /// Tests only: build group commits without the admin rule, to check
     /// that every other device refuses them.
     #[cfg(feature = "fuzzing")]
@@ -516,6 +612,7 @@ impl<S: Storage> Device<S> {
             groups: BTreeMap::new(),
             parts: PartBuffer::default(),
             record_counter: 0,
+            own: OwnList::new(true),
             mls: Vec::new(),
         };
         Self::start(storage, state)
@@ -538,6 +635,7 @@ impl<S: Storage> Device<S> {
             groups: BTreeMap::new(),
             parts: PartBuffer::default(),
             record_counter: 0,
+            own: OwnList::new(false),
             mls: Vec::new(),
         };
         Self::start(storage, state)
@@ -575,6 +673,11 @@ impl<S: Storage> Device<S> {
                 debug_assert_eq!(v2.format, 2);
                 Ok(v2.upgrade())
             }
+            3 => {
+                let v3: StateV3 = postcard::from_bytes(bytes).map_err(bad)?;
+                debug_assert_eq!(v3.format, 3);
+                Ok(v3.upgrade())
+            }
             STATE_FORMAT => postcard::from_bytes(bytes).map_err(bad),
             _ => Err(malformed("device state", "unknown format")),
         }
@@ -598,6 +701,7 @@ impl<S: Storage> Device<S> {
             certificate,
             saved: Vec::new(),
             tag_budget: DEFAULT_TAG_BUDGET,
+            gaps: BTreeMap::new(),
             #[cfg(feature = "fuzzing")]
             skip_own_checks: false,
         })
@@ -712,16 +816,6 @@ impl<S: Storage> Device<S> {
     /// The request this device sends to an approved device of its account.
     pub fn certificate_request(&self) -> Result<CertificateRequest> {
         CertificateRequest::new(&self.state.account, self.state.device_id, &self.key)
-    }
-
-    /// Certifies another device of this account. Needs the identity key.
-    pub fn certify_device(&self, request: &[u8]) -> Result<DeviceCertificate> {
-        let identity = self
-            .identity
-            .as_ref()
-            .ok_or(Error::State("this device does not hold the identity key"))?;
-        let request = CertificateRequest::from_bytes(request)?;
-        identity.certify(&self.state.account, &request)
     }
 
     /// Installs the certificate an approved device made for this one.
@@ -975,80 +1069,31 @@ impl<S: Storage> Device<S> {
         Ok((kp, cert))
     }
 
-    /// The device a key package belongs to, as its own certificate names
-    /// it, after the leaf check that adding it runs (`docs/wire.md` 4, rule
-    /// 4): the certificate is valid for the leaf's key, and the account's
-    /// identity key is this account's, the pinned one, or one not yet
-    /// pinned (pinned only when the package is added). The key directory's
-    /// label for a package is the server's word: this names the device to
-    /// compare with the device list the client checked (`docs/wire.md`
-    /// 7.4.5) before it passes the package, and the device, to a call that
-    /// adds it. Changes nothing.
-    pub fn key_package_device(&self, key_package: &[u8]) -> Result<DeviceRef> {
-        let (_, cert) = self.check_key_package(key_package, &mut BTreeMap::new())?;
-        Ok(DeviceRef::from(&cert))
-    }
-
-    /// Parses and checks key packages for a direct message with `peer`, or
-    /// for a group when `peer` is `None`. A group needs key packages that
-    /// declare support for the group settings extension. Each package must
-    /// be of a device in `expected`, as its own certificate names it
-    /// (`docs/wire.md` 7.4.5). Only a rejoin request passes `None`: its
-    /// package is bound by the request's signature to a device that is
-    /// already in the group.
-    fn check_key_packages(
+    /// Parses and checks the key package of a rejoin request for a group:
+    /// it must declare support for groups, be valid at any time, and not be
+    /// this device's own. Its device is bound by the request's signature to
+    /// one already in the group, so no admission applies.
+    fn check_rejoin_package(
         &self,
-        peer: Option<&str>,
-        key_packages: &[Vec<u8>],
-        expected: Option<&[DeviceRef]>,
+        bytes: &[u8],
         new_pins: &mut BTreeMap<String, [u8; 32]>,
-    ) -> Result<(Vec<KeyPackage>, Vec<DeviceRef>)> {
-        let mut out = Vec::new();
-        let mut refs = Vec::new();
-        let mut seen = BTreeSet::new();
-        for bytes in key_packages {
-            let (kp, cert) = self.check_key_package(bytes, new_pins)?;
-            let leaf = kp.leaf_node();
-            match peer {
-                Some(peer) if cert.account != peer && cert.account != self.state.account => {
-                    return Err(Error::Membership(format!(
-                        "{} is not part of this conversation",
-                        cert.account
-                    )));
-                }
-                None if !supports_groups(leaf) => {
-                    return Err(Error::NeedsUpdate {
-                        account: cert.account.clone(),
-                        device_id: cert.device_id.to_hex(),
-                    });
-                }
-                None if !is_timeless(kp.life_time()) && !self.skipping_own_checks() => {
-                    return Err(Error::Membership(
-                        "a key package for a group must be valid at any time".into(),
-                    ));
-                }
-                _ => {}
-            }
-            if cert.account == self.state.account && cert.device_id == self.state.device_id {
-                return Err(Error::Membership("a key package of this device".into()));
-            }
-            if !seen.insert((cert.account.clone(), cert.device_id)) {
-                return Err(Error::Membership("two key packages for one device".into()));
-            }
-            let r = DeviceRef::from(&cert);
-            if let Some(expected) = expected
-                && !expected.contains(&r)
-            {
-                return Err(Error::Membership(format!(
-                    "a key package is of {} device {}, which was not asked for",
-                    r.account,
-                    r.device_id.to_hex()
-                )));
-            }
-            refs.push(r);
-            out.push(kp);
+    ) -> Result<(KeyPackage, DeviceRef)> {
+        let (kp, cert) = self.check_key_package(bytes, new_pins)?;
+        if !supports_groups(kp.leaf_node()) {
+            return Err(Error::NeedsUpdate {
+                account: cert.account.clone(),
+                device_id: cert.device_id.to_hex(),
+            });
         }
-        Ok((out, refs))
+        if !is_timeless(kp.life_time()) && !self.skipping_own_checks() {
+            return Err(Error::Membership(
+                "a key package for a group must be valid at any time".into(),
+            ));
+        }
+        if cert.account == self.state.account && cert.device_id == self.state.device_id {
+            return Err(Error::Membership("a key package of this device".into()));
+        }
+        Ok((kp, DeviceRef::from(&cert)))
     }
 
     /// Tests only: whether this device builds commits without the group
@@ -1085,67 +1130,6 @@ impl<S: Storage> Device<S> {
     }
 
     // ----- direct messages -----
-
-    /// Starts a direct message with `peer`. `key_packages` holds one key
-    /// package for each device to add: the peer's devices, and this
-    /// account's other devices. `expected` holds the devices the caller
-    /// means to add, from the device lists it checked; a key package of any
-    /// other device, as its own certificate names it, refuses the call
-    /// (`docs/wire.md` 7.4.5). A device in `expected` without a package is
-    /// not an error. The device merges the commit at once; if the group log
-    /// rejects the new group, call `forget_group`.
-    pub fn start_dm(
-        &mut self,
-        peer: &str,
-        key_packages: &[Vec<u8>],
-        expected: &[DeviceRef],
-    ) -> Result<DmStarted> {
-        validate_account(peer)?;
-        if peer == self.state.account {
-            return Err(Error::Membership(
-                "a direct message needs another account".into(),
-            ));
-        }
-        self.transact(|d| {
-            let mut new_pins = BTreeMap::new();
-            let (kps, refs) =
-                d.check_key_packages(Some(peer), key_packages, Some(expected), &mut new_pins)?;
-            if !refs.iter().any(|r| r.account == peer) {
-                return Err(Error::Membership(format!("no device of {peer} to add")));
-            }
-            let group_id = crate::codec::random::<GROUP_ID_LEN>()?.to_vec();
-            let credential = d.credential()?;
-            let mut group = MlsGroup::new_with_group_id(
-                &d.provider,
-                &d.key,
-                &create_config(MAX_PAST_EPOCHS).build(),
-                GroupId::from_slice(&group_id),
-                credential,
-            )
-            .map_err(mls)?;
-            let (commit, welcome, group_info) =
-                group.add_members(&d.provider, &d.key, &kps).map_err(mls)?;
-            group.merge_pending_commit(&d.provider).map_err(mls)?;
-            for (account, key) in new_pins {
-                d.state.trust.pin_new(&account, key);
-            }
-            d.state.groups.insert(
-                group_id.clone(),
-                GroupMeta::new(GroupKind::Dm {
-                    peer: peer.to_owned(),
-                }),
-            );
-            Ok(DmStarted {
-                group_id: GroupIdBytes(group_id),
-                peer: peer.to_owned(),
-                commit: ser("commit", &commit)?,
-                welcome: ser("welcome", &welcome)?,
-                group_info: group_info
-                    .map(|gi| ser("group info", &MlsMessageOut::from(gi)))
-                    .transpose()?,
-            })
-        })
-    }
 
     /// Joins a direct message from a Welcome, after checking every member.
     /// A group's Welcome is refused: see `join_group`.
@@ -1453,63 +1437,10 @@ impl<S: Storage> Device<S> {
         })
     }
 
-    /// Adds devices to a conversation. In a DM: the peer's new devices or
-    /// this account's. In a group also devices of new accounts, which needs
-    /// an admin (`docs/wire.md` 7.4.3).
-    ///
-    /// Each key package must be of a device in `expected`, as the package's
-    /// own certificate names it, or nothing is added: a server that labels
-    /// a signed-out device's package, or another account's, with a listed
-    /// device's id gets an error instead of that device in the group
-    /// (`docs/wire.md` 7.4.5). `expected` holds the devices the caller
-    /// means to add, from the device lists it checked; a device in it
-    /// without a package is not an error.
-    pub fn add_devices(
-        &mut self,
-        group_id: &GroupIdBytes,
-        key_packages: &[Vec<u8>],
-        expected: &[DeviceRef],
-    ) -> Result<Commit> {
-        self.transact(|d| {
-            let peer = d.meta(group_id)?.peer().map(str::to_owned);
-            let mut new_pins = BTreeMap::new();
-            let (kps, refs) =
-                d.check_key_packages(peer.as_deref(), key_packages, Some(expected), &mut new_pins)?;
-            if peer.is_some() && !new_pins.is_empty() {
-                return Err(Error::Membership(
-                    "a new account cannot join a direct message".into(),
-                ));
-            }
-            let mut group = d.load_group(group_id)?;
-            let present: BTreeSet<_> = d
-                .member_certificates(&group)?
-                .into_iter()
-                .map(|(_, c)| DeviceRef::from(&c))
-                .collect();
-            if refs.iter().any(|r| present.contains(r)) {
-                return Err(Error::Membership(
-                    "that device is already in the group".into(),
-                ));
-            }
-            let epoch = group.epoch().as_u64();
-            let (commit, welcome, group_info) =
-                group.add_members(&d.provider, &d.key, &kps).map_err(mls)?;
-            d.check_own_commit(group_id, &group)?;
-            for (account, key) in new_pins {
-                d.state.trust.pin_new(&account, key);
-            }
-            let out = Self::commit_out(group_id, epoch, &commit, Some(welcome), group_info)?;
-            d.hold_pending(group_id, &out)?;
-            Ok(out)
-        })
-    }
-
-    /// Removes devices from a group, for example one that was signed out.
-    pub fn remove_devices(
-        &mut self,
-        group_id: &GroupIdBytes,
-        devices: &[DeviceRef],
-    ) -> Result<Commit> {
+    /// Removes devices from a conversation: the devices of accounts the
+    /// person removes (`remove_accounts`), or those a list dropped
+    /// (`remove_unlisted`).
+    fn remove_devices(&mut self, group_id: &GroupIdBytes, devices: &[DeviceRef]) -> Result<Commit> {
         self.transact(|d| {
             let mut group = d.load_group(group_id)?;
             let members = d.member_certificates(&group)?;

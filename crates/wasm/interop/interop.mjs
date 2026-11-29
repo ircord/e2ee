@@ -51,14 +51,37 @@ function ok(cond, what) {
   checks++;
 }
 
+const now = Date.now();
 const aliceStore = memoryStore();
 let alice = wasm.E2eeDevice.createAccount(aliceStore, "alice");
 await native("create", { account: "bob" });
 const bobDevice = await native("device");
 
+// What an honest server answers about each account. The answer goes to
+// the core as it arrived; the core picks the devices.
+const bobKey = unhex(await native("identity_key"));
+const bobList = unhex(await native("publish_list"));
+const bobClaim = (kps) => ({ identityKey: bobKey, deviceList: bobList, keyPackages: kps.map(unhex) });
+
+// Alice signs her own first list, from the certificates her directory shows.
+let aliceList;
+const aliceDirectory = (certificates) => ({
+  identityKey: alice.identityKey, deviceList: aliceList, certificates,
+});
+function publishAlice(certificates) {
+  const step = alice.nextDeviceList(aliceDirectory(certificates), now);
+  ok(step.step === "publish", `alice signs a list (${step.step})`);
+  aliceList = step.list;
+  ok(alice.nextDeviceList(aliceDirectory(certificates), now).step === "current", "alice's list is current");
+}
+publishAlice([alice.certificate]);
+const firstAliceList = aliceList;
+
 // 1. Wasm starts a DM with the native device.
 const bobKps = await native("key_packages", { n: 2 });
-const started = alice.startDm("bob", bobKps.slice(0, 1).map(unhex), [bobDevice]);
+const started = alice.startDm("bob", bobClaim(bobKps.slice(0, 1)), null, now);
+ok(started.added.length === 1 && started.added[0].deviceId === bobDevice.deviceId, "wasm added bob's listed device");
+ok(started.admissions[0].list.state === "checked", "wasm checked bob's native-signed list");
 const joined = await native("join", { welcome: hex(started.welcome) });
 ok(joined.group === started.groupId && joined.peer === "alice", "native joined the wasm-made group");
 const g = started.groupId;
@@ -121,7 +144,8 @@ await wasmToNative("still here");
 // 6. The native device starts a DM with the wasm device.
 const aliceKps = alice.keyPackages(1);
 const started2 = await native("start_dm", {
-  peer: "alice", kps: [hex(aliceKps[0])], expected: [{ account: "alice", deviceId: alice.deviceId }],
+  peer: "alice",
+  theirs: { identityKey: hex(alice.identityKey), deviceList: hex(aliceList), keyPackages: [hex(aliceKps[0])] },
 });
 const joined2 = alice.joinDm(unhex(started2.welcome));
 ok(joined2.groupId === started2.group && joined2.peer === "bob", "wasm joined the native-made group");
@@ -152,39 +176,70 @@ ok(hex(back.credentialId) === hex(cred), "wasm opened the native hand-off");
 ok(back.prf === undefined, "the hand-off's output stays inside the core");
 assert.throws(() => key.open(sealedBack));
 checks++;
-const bobKey = unhex(await native("identity_key"));
 const bobWrap = unhex(await native("passkey_wrap", { credential: hex(cred), prf: hex(prf) }));
 const bobLaptop = wasm.E2eeDevice.createFromHandoff(memoryStore(), "bob", bobWrap, back, bobKey);
 ok(bobLaptop.holdsIdentity && hex(bobLaptop.identityKey) === hex(bobKey), "wasm added a device from the native wrap");
 const record = bobLaptop.openAccountRecord(unhex(await native("account_record", { json: '{"verified":[]}' })));
-ok(record.counter === 1 && record.json === '{"verified":[]}', "wasm opened the native account record");
+const recordJson = JSON.parse(record.json);
+ok(record.counter === 1 && recordJson.verified.length === 0, "wasm opened the native account record");
+ok(hex(Buffer.from(recordJson.deviceList, "base64")) === hex(bobList), "the native core put its list in the record");
+ok(hex(bobLaptop.ownDeviceList) === hex(bobList) && !record.listStale, "wasm anchored the record's list");
 assert.throws(
   () => wasm.E2eeDevice.createFromPasskey(memoryStore(), "bob", bobWrap, new Uint8Array(32), bobKey),
   (e) => e.code === "passkey",
 );
 checks++;
 
-// 8. A key package is added only as the device its own certificate names.
-// The server labels the package of a signed-out device of Alice's with the
-// id of the device her list names; the wasm build refuses it.
+// 8. A key package is added only as the device its own certificate names,
+// and only when the account's list names that device. Alice approves two
+// devices and signs one of them out; the server hands its package over
+// anyway. Both builds reach the same decision on the same answer.
 function aliceDevice() {
   const d = wasm.E2eeDevice.createDevice(memoryStore(), "alice");
-  d.installCertificate(alice.certifyDevice(d.certificateRequest()));
+  d.installCertificate(alice.certifyDevice(d.certificateRequest(), now));
   return d;
 }
 const listedDevice = aliceDevice();
 const signedOut = aliceDevice();
-const listed = [{ account: "alice", deviceId: listedDevice.deviceId }];
+alice.signOut(signedOut.deviceId);
+publishAlice([alice.certificate, listedDevice.certificate, signedOut.certificate]);
+const aliceClaim = (kps) => ({ identityKey: alice.identityKey, deviceList: aliceList, keyPackages: kps });
 const relabelled = signedOut.keyPackages(1);
-const named = alice.keyPackageDevice(relabelled[0]);
-ok(named.account === "alice" && named.deviceId === signedOut.deviceId, "wasm names a key package's own device");
-assert.throws(() => alice.addDevices(g, relabelled, listed), (e) => e.code === "membership");
+assert.throws(
+  () => alice.addDevices(g, [{ account: "alice", answer: aliceClaim(relabelled) }], now),
+  (e) => e.code === "not-admitted" && e.admissions[0].held[0].why === "not-listed",
+);
 checks++;
-const real = listedDevice.keyPackages(1);
-ok(alice.keyPackageDevice(real[0]).deviceId === listedDevice.deviceId, "wasm names the listed device");
-const letIn = alice.addDevices(g, real, listed);
+const own = alice.admit("alice", aliceClaim([]), now);
+const gap = own.work.find((w) => w.groupId === g);
+ok(own.work.length === 2 && gap.role === "own" && gap.addDue, "wasm finds the gap in both its DMs");
+ok(gap.add.length === 1 && gap.add[0] === listedDevice.deviceId, "the gap is the listed device");
+const nativeView = await native("admit", {
+  account: "alice",
+  answer: { identityKey: hex(alice.identityKey), deviceList: hex(aliceList), keyPackages: [hex(relabelled[0])] },
+});
+ok(nativeView.list === `checked:${own.list.counter}`, "native checks the wasm-signed list alike");
+ok(nativeView.devices.length === 2 && nativeView.ready.length === 0, "native holds the signed-out device back too");
+const letIn = alice.addDevices(g, [{ account: "alice", answer: aliceClaim(listedDevice.keyPackages(1)) }], now);
 ok(letIn.welcome instanceof Uint8Array, "wasm adds the listed device");
+ok(letIn.added.length === 1 && letIn.added[0].deviceId === listedDevice.deviceId, "only the listed device");
 alice.discardCommit(g);
+
+// 9. A device added with a passkey starts from the list the account record
+// carries: before that it takes no list that leaves it out, and after it a
+// replayed older list is refused.
+const passkeyLaptop = wasm.E2eeDevice.createFromPasskey(memoryStore(), "alice", aliceWrap, prf, alice.identityKey);
+const shown = (deviceList) => ({
+  identityKey: alice.identityKey, deviceList,
+  certificates: [alice.certificate, listedDevice.certificate, passkeyLaptop.certificate],
+});
+let laptopStep = passkeyLaptop.nextDeviceList(shown(firstAliceList), now);
+ok(laptopStep.step === "held" && laptopStep.reason === "unanchored", "an unanchored device signs nothing");
+passkeyLaptop.anchorDeviceList(alice.ownDeviceList);
+laptopStep = passkeyLaptop.nextDeviceList(shown(firstAliceList), now);
+ok(laptopStep.step === "held" && laptopStep.reason === "older", "the anchor refuses a replayed list");
+laptopStep = passkeyLaptop.nextDeviceList(shown(aliceList), now);
+ok(laptopStep.step === "publish" && laptopStep.counter === own.list.counter + 1, "the laptop adds itself to the newest list");
 
 child.stdin.end();
 console.log(`interop: ${checks} checks passed between wasm and native`);

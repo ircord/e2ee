@@ -1,36 +1,55 @@
 //! Group tests: several accounts, candidate commits, the admin rule,
 //! identity changes, device lists, rejoining, and state from phase 1.
 
+use ircord_e2ee::testing::{Directory, NOW};
 use ircord_e2ee::*;
 
 type Dev = Device<MemoryStorage>;
 
-fn account(name: &str) -> Dev {
-    Device::create_account(MemoryStorage::new(), name).unwrap()
+/// A new account's first device, published to `dir` with its first list.
+fn account(dir: &mut Directory, name: &str) -> Dev {
+    let mut d = Device::create_account(MemoryStorage::new(), name).unwrap();
+    dir.register(&d);
+    dir.publish(&mut d, NOW);
+    d
 }
 
-/// The devices a caller expects key packages of.
-fn devices(ds: &[&Dev]) -> Vec<DeviceRef> {
-    ds.iter().map(|d| d.device_ref()).collect()
-}
-
-/// `d` as the one device a caller expects a key package of.
-fn only(d: &Dev) -> Vec<DeviceRef> {
-    devices(&[d])
-}
-
-/// A further device of `first`'s account, certified by `first`.
-fn another_device(first: &Dev) -> Dev {
+/// A further device of `first`'s account, certified by `first`, and the
+/// list `first` signs with it.
+fn another_device(dir: &mut Directory, first: &mut Dev) -> Dev {
     let mut d = Device::create_device(MemoryStorage::new(), first.account()).unwrap();
     let cert = first
-        .certify_device(&d.certificate_request().unwrap().to_bytes())
+        .certify_device(&d.certificate_request().unwrap().to_bytes(), NOW)
         .unwrap();
     d.install_certificate(&cert.to_bytes()).unwrap();
+    dir.register(&d);
+    dir.publish(first, NOW);
     d
+}
+
+/// The person signs `device` out on `on`: it is deleted on the server and
+/// left out of the account's next list.
+fn sign_out(dir: &mut Directory, on: &mut Dev, device: DeviceId) {
+    on.sign_out(device).unwrap();
+    dir.delete(on.account(), device);
+    assert!(matches!(dir.publish(on, NOW), ListStep::Publish { .. }));
 }
 
 fn kp(d: &mut Dev) -> Vec<u8> {
     d.key_packages(1).unwrap().remove(0)
+}
+
+/// An account and a claim of one key package of each of its devices.
+fn person(dir: &Directory, ds: &mut [&mut Dev]) -> (String, Fetched) {
+    let account = ds[0].account().to_owned();
+    let kps = ds.iter_mut().map(|d| kp(d)).collect();
+    let claim = dir.claim(&account, kps);
+    (account, claim)
+}
+
+/// A claim of one key package of each device, of one account.
+fn claim(dir: &Directory, ds: &mut [&mut Dev]) -> Fetched {
+    person(dir, ds).1
 }
 
 fn text(p: &Received) -> &str {
@@ -95,28 +114,29 @@ fn settle(devs: &mut [&mut Dev], g: &GroupIdBytes, candidates: &[Vec<u8>]) -> us
     winner.unwrap()
 }
 
-/// Alice (two devices, creator), Bob and Carol (one each) in a group.
+/// Alice (two devices, creator), Bob and Carol (one each) in a group, and
+/// their directory.
 struct Three {
     a1: Dev,
     a2: Dev,
     b1: Dev,
     c1: Dev,
     g: GroupIdBytes,
+    dir: Directory,
 }
 
 fn three() -> Three {
-    let mut a1 = account("alice");
-    let mut a2 = another_device(&a1);
-    let mut b1 = account("bob");
-    let mut c1 = account("carol");
+    let mut dir = Directory::new();
+    let mut a1 = account(&mut dir, "alice");
+    let mut a2 = another_device(&mut dir, &mut a1);
+    let mut b1 = account(&mut dir, "bob");
+    let mut c1 = account(&mut dir, "carol");
+    let people = [person(&dir, &mut [&mut b1]), person(&dir, &mut [&mut c1])];
     let created = a1
-        .create_group(
-            "Weekend plans",
-            &[kp(&mut a2), kp(&mut b1), kp(&mut c1)],
-            &devices(&[&a2, &b1, &c1]),
-        )
+        .create_group("Weekend plans", &people, &claim(&dir, &mut [&mut a2]), NOW)
         .unwrap();
     assert_eq!(created.members.len(), 4);
+    assert_eq!(created.added.len(), 3);
     for d in [&mut a2, &mut b1, &mut c1] {
         let j = d.join_group(&created.welcome).unwrap();
         assert_eq!(j.group_id, created.group_id);
@@ -128,7 +148,14 @@ fn three() -> Three {
     }
     let g = created.group_id;
     assert_same_state(&[&a1, &a2, &b1, &c1], &g);
-    Three { a1, a2, b1, c1, g }
+    Three {
+        a1,
+        a2,
+        b1,
+        c1,
+        g,
+        dir,
+    }
 }
 
 /// The gate of the phase 2 build plan: in a group of three accounts, two
@@ -144,12 +171,16 @@ fn competing_commits_settle_alike_in_either_order() {
             mut b1,
             mut c1,
             g,
+            mut dir,
         } = three();
-        let mut b2 = another_device(&b1);
+        let mut b2 = another_device(&mut dir, &mut b1);
         let epoch = b1.epoch(&g).unwrap();
         // Bob adds his second device; Carol updates her key. Both name the
         // same epoch.
-        let bob = b1.add_devices(&g, &[kp(&mut b2)], &only(&b2)).unwrap();
+        let bob = b1
+            .add_devices(&g, &[person(&dir, &mut [&mut b2])], NOW)
+            .unwrap()
+            .commit;
         let carol = c1.self_update(&g).unwrap();
         assert_eq!((bob.epoch, carol.epoch), (epoch, epoch));
         let commits = [bob.commit.clone(), carol.commit.clone()];
@@ -174,7 +205,10 @@ fn competing_commits_settle_alike_in_either_order() {
             assert_same_state(&[&a1, &a2, &b1, &b2, &c1], &g);
             say(&mut b2, &mut [&mut a1, &mut a2, &mut c1], &g, "bob's phone");
         } else {
-            let again = b1.add_devices(&g, &[kp(&mut b2)], &only(&b2)).unwrap();
+            let again = b1
+                .add_devices(&g, &[person(&dir, &mut [&mut b2])], NOW)
+                .unwrap()
+                .commit;
             assert_eq!(again.epoch, epoch + 1);
             settle(
                 &mut [&mut a1, &mut a2, &mut b1, &mut c1],
@@ -202,6 +236,7 @@ fn an_invalid_first_candidate_is_skipped_by_every_device() {
         mut b1,
         mut c1,
         g,
+        ..
     } = three();
     // Carol is no admin. Her core refuses to remove Bob ...
     assert!(matches!(
@@ -256,25 +291,20 @@ fn a_device_never_accepts_its_own_commit_once_dropped() {
 
 #[test]
 fn a_group_of_four_accounts_and_seven_devices() {
-    let mut a1 = account("alice");
-    let mut a2 = another_device(&a1);
-    let mut b1 = account("bob");
-    let mut b2 = another_device(&b1);
-    let mut c1 = account("carol");
-    let mut c2 = another_device(&c1);
-    let mut d1 = account("dave");
+    let mut dir = Directory::new();
+    let mut a1 = account(&mut dir, "alice");
+    let mut a2 = another_device(&mut dir, &mut a1);
+    let mut b1 = account(&mut dir, "bob");
+    let mut b2 = another_device(&mut dir, &mut b1);
+    let mut c1 = account(&mut dir, "carol");
+    let mut c2 = another_device(&mut dir, &mut c1);
+    let mut d1 = account(&mut dir, "dave");
+    let people = [
+        person(&dir, &mut [&mut b1, &mut b2]),
+        person(&dir, &mut [&mut c1, &mut c2]),
+    ];
     let created = a1
-        .create_group(
-            "Four",
-            &[
-                kp(&mut a2),
-                kp(&mut b1),
-                kp(&mut b2),
-                kp(&mut c1),
-                kp(&mut c2),
-            ],
-            &devices(&[&a2, &b1, &b2, &c1, &c2]),
-        )
+        .create_group("Four", &people, &claim(&dir, &mut [&mut a2]), NOW)
         .unwrap();
     for d in [&mut a2, &mut b1, &mut b2, &mut c1, &mut c2] {
         d.join_group(&created.welcome).unwrap();
@@ -288,7 +318,10 @@ fn a_group_of_four_accounts_and_seven_devices() {
     );
 
     // Alice adds Dave.
-    let add = a1.add_devices(&g, &[kp(&mut d1)], &only(&d1)).unwrap();
+    let add = a1
+        .add_devices(&g, &[person(&dir, &mut [&mut d1])], NOW)
+        .unwrap()
+        .commit;
     settle(
         &mut [&mut a1, &mut a2, &mut b1, &mut b2, &mut c1, &mut c2],
         &g,
@@ -392,13 +425,14 @@ fn the_admin_rule() {
         mut b1,
         mut c1,
         g,
+        mut dir,
     } = three();
-    let mut d1 = account("dave");
-    let mut c2 = another_device(&c1);
+    let mut d1 = account(&mut dir, "dave");
+    let mut c2 = another_device(&mut dir, &mut c1);
     // A member who is no admin cannot add or remove other accounts, or
     // change the settings ...
     assert!(matches!(
-        b1.add_devices(&g, &[kp(&mut d1)], &only(&d1)),
+        b1.add_devices(&g, &[person(&dir, &mut [&mut d1])], NOW),
         Err(Error::NotAdmin(_))
     ));
     assert!(matches!(
@@ -411,14 +445,14 @@ fn the_admin_rule() {
     ));
     assert_eq!(b1.epoch(&g).unwrap(), a1.epoch(&g).unwrap());
     // ... but manages the devices of its own account.
-    let add = c1.add_devices(&g, &[kp(&mut c2)], &only(&c2)).unwrap();
+    let add = c1
+        .add_devices(&g, &[person(&dir, &mut [&mut c2])], NOW)
+        .unwrap()
+        .commit;
     settle(&mut [&mut a1, &mut a2, &mut b1, &mut c1], &g, &[add.commit]);
     c2.join_group(add.welcome.as_ref().unwrap()).unwrap();
-    let carol_phone = DeviceRef {
-        account: "carol".into(),
-        device_id: c2.device_id(),
-    };
-    let remove = c1.remove_devices(&g, &[carol_phone]).unwrap();
+    sign_out(&mut dir, &mut c1, c2.device_id());
+    let remove = c1.remove_unlisted(&g, "carol").unwrap();
     settle(
         &mut [&mut a1, &mut a2, &mut b1, &mut c1],
         &g,
@@ -470,16 +504,12 @@ fn the_admin_rule() {
 
 #[test]
 fn a_group_without_admins_falls_back_to_its_first_member() {
-    let mut a1 = account("alice");
-    let mut b1 = account("bob");
-    let mut c1 = account("carol");
-    let created = a1
-        .create_group(
-            "Fallback",
-            &[kp(&mut b1), kp(&mut c1)],
-            &devices(&[&b1, &c1]),
-        )
-        .unwrap();
+    let mut dir = Directory::new();
+    let mut a1 = account(&mut dir, "alice");
+    let mut b1 = account(&mut dir, "bob");
+    let mut c1 = account(&mut dir, "carol");
+    let people = [person(&dir, &mut [&mut b1]), person(&dir, &mut [&mut c1])];
+    let created = a1.create_group("Fallback", &people, &None, NOW).unwrap();
     let g = created.group_id;
     for d in [&mut b1, &mut c1] {
         d.join_group(&created.welcome).unwrap();
@@ -522,21 +552,24 @@ fn an_identity_change_in_a_group_is_applied_and_reported() {
         mut b1,
         mut c1,
         g,
+        ..
     } = three();
     // Carol verified Bob.
     c1.set_verified("bob", true).unwrap();
-    // Bob starts fresh: a new identity, new devices.
-    let mut fresh = account("bob");
+    // Bob starts fresh: a new identity, new devices, a new directory.
+    let mut fresh_dir = Directory::new();
+    let mut fresh = account(&mut fresh_dir, "bob");
     let fresh_key = fresh.identity_key().unwrap();
     // Alice, the admin, acknowledges the change, then lets Bob back in.
     assert!(matches!(
-        a1.let_back_in(&g, "bob", &[kp(&mut fresh)], &only(&fresh)),
+        a1.let_back_in(&g, "bob", &claim(&fresh_dir, &mut [&mut fresh]), NOW),
         Err(Error::IdentityChanged { .. })
     ));
     a1.accept_identity_change("bob", fresh_key).unwrap();
     let back = a1
-        .let_back_in(&g, "bob", &[kp(&mut fresh)], &only(&fresh))
-        .unwrap();
+        .let_back_in(&g, "bob", &claim(&fresh_dir, &mut [&mut fresh]), NOW)
+        .unwrap()
+        .commit;
     // Every member applies it, whatever it had pinned; Carol and Alice's
     // second device report the change.
     for d in [&mut a2, &mut c1, &mut b1] {
@@ -585,87 +618,115 @@ fn an_identity_change_in_a_group_is_applied_and_reported() {
 }
 
 #[test]
-fn device_lists_only_move_forward_and_name_stale_devices() {
+fn device_lists_only_move_forward_and_name_dropped_devices() {
     let Three {
         mut a1,
         mut a2,
         mut b1,
+        mut c1,
         g,
-        ..
+        mut dir,
     } = three();
     let a2_id = a2.device_id();
-    let v1 = a1.sign_device_list(&[a1.device_id(), a2_id]).unwrap();
-    // Signing records nothing: the device moves on once it checks the list
-    // the server kept.
-    let again = a1.sign_device_list(&[a1.device_id()]).unwrap();
-    assert_eq!(DeviceList::from_bytes(&again).unwrap().counter, 1);
-    a1.check_device_list(&v1).unwrap();
-    let v2 = a1.sign_device_list(&[a1.device_id()]).unwrap();
-    // Bob sees the newest list first; the older one is refused.
-    let checked = b1.check_device_list(&v2).unwrap();
-    assert_eq!(checked.counter, 2);
+    let older = dir.entry("alice");
+    // Signing records nothing: until the server takes a list and Alice
+    // checks it, she signs the same counter again.
+    a1.sign_out(a2_id).unwrap();
+    dir.delete("alice", a2_id);
+    let first = a1.next_device_list(&dir.entry("alice"), NOW).unwrap();
+    let again = a1.next_device_list(&dir.entry("alice"), NOW).unwrap();
+    assert_eq!(first, again);
+    let ListStep::Publish { list, counter } = first else {
+        panic!("{first:?}")
+    };
+    assert!(dir.offer_list("alice", &list));
     assert_eq!(
-        checked.stale,
-        vec![(
-            g.clone(),
-            DeviceRef {
-                account: "alice".into(),
-                device_id: a2_id
-            }
-        )]
+        a1.next_device_list(&dir.entry("alice"), NOW).unwrap(),
+        ListStep::Current
     );
-    assert!(b1.check_device_list(&v1).is_err());
-    assert!(b1.check_device_list(&v2).is_ok());
-    // A list from another identity is an identity change.
-    let other = account("alice");
-    let forged = other.sign_device_list(&[other.device_id()]).unwrap();
-    assert!(matches!(
-        b1.check_device_list(&forged),
-        Err(Error::IdentityChanged { .. })
-    ));
-    // Alice's own devices remove the dropped one.
-    let remove = a1
-        .remove_devices(
-            &g,
-            &checked
-                .stale
-                .iter()
-                .map(|(_, d)| d.clone())
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
+    // Bob, no admin, sees the drop and leaves it to Alice's own devices.
+    let seen = b1.admit("alice", &dir.entry("alice"), NOW).unwrap();
+    assert_eq!(seen.list, ListState::Checked { counter });
+    assert_eq!(seen.devices, vec![a1.device_id()]);
+    assert_eq!(
+        seen.work,
+        vec![Work {
+            group_id: g.clone(),
+            add: vec![],
+            remove: vec![a2.device_ref()],
+            role: Role::Member,
+            add_due: false,
+            remove_due: false,
+        }]
+    );
+    // The older list is refused, and so is one of another identity.
+    assert_eq!(
+        b1.admit("alice", &older, NOW).unwrap().list,
+        ListState::Refused(ListRefused::Older)
+    );
+    let mut elsewhere = Directory::new();
+    account(&mut elsewhere, "alice");
+    assert_eq!(
+        b1.admit("alice", &elsewhere.entry("alice"), NOW)
+            .unwrap()
+            .list,
+        ListState::Refused(ListRefused::IdentityChanged)
+    );
+    // Alice's own device removes the dropped one at once.
+    let own = a1.admit("alice", &dir.entry("alice"), NOW).unwrap();
+    assert_eq!(own.work[0].role, Role::Own);
+    assert!(own.work[0].remove_due);
+    let remove = a1.remove_unlisted(&g, "alice").unwrap();
     settle(
-        &mut [&mut a1, &mut b1],
+        &mut [&mut a1, &mut b1, &mut c1],
         &g,
         core::slice::from_ref(&remove.commit),
     );
     a2.apply_candidates(&g, &[remove.commit]).unwrap();
     assert!(!a2.is_active(&g).unwrap());
+    // Nothing is left to remove.
+    assert!(matches!(
+        a1.remove_unlisted(&g, "alice"),
+        Err(Error::Membership(_))
+    ));
 }
 
 #[test]
 fn a_key_package_from_before_groups_needs_an_update() {
-    let mut a1 = account("alice");
-    let mut b1 = account("bob");
+    let mut dir = Directory::new();
+    let mut a1 = account(&mut dir, "alice");
+    let mut b1 = account(&mut dir, "bob");
     let old = b1.legacy_key_package_for_tests().unwrap();
-    assert!(matches!(
-        a1.create_group("Old", core::slice::from_ref(&old), &only(&b1)),
-        Err(Error::NeedsUpdate { .. })
-    ));
+    let Err(Error::NotAdmitted(admissions)) = a1.create_group(
+        "Old",
+        &[("bob".into(), dir.claim("bob", vec![old.clone()]))],
+        &None,
+        NOW,
+    ) else {
+        panic!("a key package from before groups joined a group")
+    };
+    assert_eq!(admissions[0].held[0].why, HeldWhy::NeedsUpdate);
     // It still starts a DM.
-    let dm = a1.start_dm("bob", &[old], &only(&b1)).unwrap();
+    let dm = a1
+        .start_dm("bob", &dir.claim("bob", vec![old]), &None, NOW)
+        .unwrap();
     b1.join_dm(&dm.welcome).unwrap();
 }
 
 #[test]
 fn dm_and_group_welcomes_do_not_mix() {
-    let mut a1 = account("alice");
-    let mut b1 = account("bob");
-    let mut c1 = account("carol");
-    let dm = a1.start_dm("bob", &[kp(&mut b1)], &only(&b1)).unwrap();
+    let mut dir = Directory::new();
+    let mut a1 = account(&mut dir, "alice");
+    let mut b1 = account(&mut dir, "bob");
+    let mut c1 = account(&mut dir, "carol");
+    let dm = a1
+        .start_dm("bob", &claim(&dir, &mut [&mut b1]), &None, NOW)
+        .unwrap();
     assert!(b1.join_group(&dm.welcome).is_err());
     b1.join_dm(&dm.welcome).unwrap();
-    let group = a1.create_group("G", &[kp(&mut c1)], &only(&c1)).unwrap();
+    let group = a1
+        .create_group("G", &[person(&dir, &mut [&mut c1])], &None, NOW)
+        .unwrap();
     assert!(c1.join_dm(&group.welcome).is_err());
     c1.join_group(&group.welcome).unwrap();
     assert_eq!(a1.groups().len(), 1, "groups() lists DMs only");
@@ -680,6 +741,7 @@ fn a_device_that_fell_out_asks_back_in() {
         mut b1,
         mut c1,
         g,
+        ..
     } = three();
     // Carol misses a commit and can no longer follow.
     let missed = a2.self_update(&g).unwrap();
@@ -733,111 +795,139 @@ fn a_phase_1_state_opens_and_keeps_its_dm() {
     let state = unhex(&v["bob_state"]);
     assert_eq!(state[0], 1, "a format 1 state");
     let mut bob = Device::open(MemoryStorage::with_state(state)).unwrap();
+    assert_eq!(
+        bob.trust().get("bob").map(|p| p.identity_key),
+        bob.identity_key(),
+        "the format 1 pin is kept"
+    );
     let joined = bob.join_dm(&unhex(&v["steps"][0]["welcome"])).unwrap();
-    assert_eq!(bob.export_state()[0], 3, "saved as format 3");
-    // Saved again, it is format 3 and opens.
+    assert_eq!(bob.export_state()[0], 4, "saved as format 4");
+    // Saved again, it is format 4 and opens.
     let again = Device::open(MemoryStorage::with_state(bob.export_state().to_vec())).unwrap();
     assert_eq!(again.groups(), vec![(joined.group_id, "alice".to_owned())]);
     assert!(!again.is_group(&again.groups()[0].0).unwrap());
 }
 
 /// An admin's client adds the device bob's device list names. A server
-/// that labels another account's key package, or bob's signed-out
-/// device's, as that device gets neither into the group, and the other
-/// account is not pinned.
+/// that puts another account's key package, or bob's signed-out device's,
+/// into bob's answer gets neither into the group, and the other account is
+/// not pinned.
 #[test]
-fn a_key_package_relabelled_as_a_listed_device_is_refused() {
+fn only_a_listed_device_of_the_account_enters_a_group() {
     let Three {
         mut a1,
         mut a2,
         mut b1,
         mut c1,
         g,
+        mut dir,
     } = three();
-    let mut b2 = another_device(&b1);
-    let mut signed_out = another_device(&b1);
-    let mut mallory = account("mallory");
-    let listed = only(&b2);
+    let mut b2 = another_device(&mut dir, &mut b1);
+    let mut signed_out = another_device(&mut dir, &mut b1);
+    sign_out(&mut dir, &mut b1, signed_out.device_id());
+    let mut elsewhere = Directory::new();
+    let mut mallory = account(&mut elsewhere, "mallory");
     let epoch = a1.epoch(&g).unwrap();
 
-    let other_account = kp(&mut mallory);
+    let hostile = dir.claim("bob", vec![kp(&mut mallory), kp(&mut signed_out)]);
+    let Err(Error::NotAdmitted(admissions)) = a1.add_devices(&g, &[("bob".into(), hostile)], NOW)
+    else {
+        panic!("a device bob's list does not name was added")
+    };
+    let why: Vec<HeldWhy> = admissions[0].held.iter().map(|h| h.why).collect();
     assert_eq!(
-        a1.key_package_device(&other_account).unwrap().account,
-        "mallory"
+        why,
+        vec![
+            HeldWhy::OtherAccount,
+            HeldWhy::NotListed,
+            HeldWhy::NoKeyPackage,
+            HeldWhy::NoKeyPackage
+        ]
     );
-    assert!(matches!(
-        a1.add_devices(&g, &[other_account], &listed),
-        Err(Error::Membership(_))
-    ));
+    let mut waiting: Vec<DeviceRef> = admissions[0].held[2..]
+        .iter()
+        .filter_map(|h| h.device.clone())
+        .collect();
+    waiting.sort();
+    let mut listed = vec![b1.device_ref(), b2.device_ref()];
+    listed.sort();
+    assert_eq!(waiting, listed, "the listed devices had no package");
     assert!(a1.trust().get("mallory").is_none());
-    let other_device = kp(&mut signed_out);
-    assert_eq!(
-        a1.key_package_device(&other_device).unwrap(),
-        only(&signed_out).remove(0)
-    );
-    assert!(matches!(
-        a1.add_devices(&g, &[other_device], &listed),
-        Err(Error::Membership(_))
-    ));
     assert_eq!(a1.epoch(&g).unwrap(), epoch);
 
-    let add = a1.add_devices(&g, &[kp(&mut b2)], &listed).unwrap();
+    let add = a1
+        .add_devices(&g, &[person(&dir, &mut [&mut b2])], NOW)
+        .unwrap()
+        .commit;
     settle(&mut [&mut a1, &mut a2, &mut b1, &mut c1], &g, &[add.commit]);
     b2.join_group(add.welcome.as_ref().unwrap()).unwrap();
     assert_same_state(&[&a1, &a2, &b1, &b2, &c1], &g);
 }
 
-/// Creating a group takes the devices the caller means to add: another
-/// account's key package, labelled as bob's device, creates nothing and
-/// pins nobody.
+/// Creating a group adds only what the people's lists name: another
+/// account's key package in bob's answer creates nothing and pins nobody.
 #[test]
-fn a_group_is_not_created_with_a_relabelled_key_package() {
-    let mut a1 = account("alice");
-    let mut b1 = account("bob");
-    let mut mallory = account("mallory");
+fn a_group_is_not_created_with_another_accounts_key_package() {
+    let mut dir = Directory::new();
+    let mut a1 = account(&mut dir, "alice");
+    let mut b1 = account(&mut dir, "bob");
+    let mut elsewhere = Directory::new();
+    let mut mallory = account(&mut elsewhere, "mallory");
+    let hostile = dir.claim("bob", vec![kp(&mut mallory)]);
     assert!(matches!(
-        a1.create_group("Plans", &[kp(&mut mallory)], &only(&b1)),
-        Err(Error::Membership(_))
+        a1.create_group("Plans", &[("bob".into(), hostile)], &None, NOW),
+        Err(Error::NotAdmitted(_))
     ));
     assert!(a1.conversations().unwrap().is_empty());
     assert!(a1.trust().get("mallory").is_none());
+    assert!(a1.trust().device_list("bob").is_none(), "nothing recorded");
     let created = a1
-        .create_group("Plans", &[kp(&mut b1)], &only(&b1))
+        .create_group("Plans", &[person(&dir, &mut [&mut b1])], &None, NOW)
         .unwrap();
     b1.join_group(&created.welcome).unwrap();
 }
 
 /// Letting a person back in takes the devices of their new device list: a
-/// signed-out device of the new identity, labelled as a listed one, stays
-/// out.
+/// signed-out device of the new identity stays out.
 #[test]
-fn a_relabelled_key_package_is_not_let_back_in() {
+fn a_signed_out_device_is_not_let_back_in() {
     let Three {
         mut a1,
         mut a2,
         mut b1,
         mut c1,
         g,
+        ..
     } = three();
-    let mut fresh = account("bob");
-    let mut signed_out = another_device(&fresh);
+    let mut fresh_dir = Directory::new();
+    let mut fresh = account(&mut fresh_dir, "bob");
+    let mut signed_out = another_device(&mut fresh_dir, &mut fresh);
+    sign_out(&mut fresh_dir, &mut fresh, signed_out.device_id());
     a1.accept_identity_change("bob", fresh.identity_key().unwrap())
         .unwrap();
     let epoch = a1.epoch(&g).unwrap();
     assert!(matches!(
-        a1.let_back_in(&g, "bob", &[kp(&mut signed_out)], &only(&fresh)),
-        Err(Error::Membership(_))
+        a1.let_back_in(
+            &g,
+            "bob",
+            &fresh_dir.claim("bob", vec![kp(&mut signed_out)]),
+            NOW
+        ),
+        Err(Error::NotAdmitted(_))
     ));
     assert_eq!(a1.epoch(&g).unwrap(), epoch);
     let back = a1
-        .let_back_in(&g, "bob", &[kp(&mut fresh)], &only(&fresh))
+        .let_back_in(&g, "bob", &claim(&fresh_dir, &mut [&mut fresh]), NOW)
         .unwrap();
+    assert_eq!(back.added, vec![fresh.device_ref()]);
     settle(
         &mut [&mut a1, &mut a2, &mut b1, &mut c1],
         &g,
-        &[back.commit],
+        &[back.commit.commit],
     );
-    fresh.join_group(back.welcome.as_ref().unwrap()).unwrap();
+    fresh
+        .join_group(back.commit.welcome.as_ref().unwrap())
+        .unwrap();
 }
 
 #[test]
@@ -848,19 +938,23 @@ fn a_key_package_that_expires_never_enters_a_group() {
         mut b1,
         mut c1,
         g,
+        mut dir,
     } = three();
     // Whether an expiring key package is still valid depends on each
     // device's clock, so groups take only key packages valid at any time.
-    let mut d1 = account("dave");
-    let expiring = d1.expiring_key_package_for_tests().unwrap();
-    assert!(matches!(
-        a1.add_devices(&g, core::slice::from_ref(&expiring), &only(&d1)),
-        Err(Error::Membership(_))
-    ));
+    let mut d1 = account(&mut dir, "dave");
+    let expiring = vec![(
+        "dave".to_string(),
+        dir.claim("dave", vec![d1.expiring_key_package_for_tests().unwrap()]),
+    )];
+    let Err(Error::NotAdmitted(admissions)) = a1.add_devices(&g, &expiring, NOW) else {
+        panic!("an expiring key package was added")
+    };
+    assert_eq!(admissions[0].held[0].why, HeldWhy::Invalid);
     // A core that adds it anyway is refused by every member alike.
     let mut rogue = Device::open(MemoryStorage::with_state(a1.export_state().to_vec())).unwrap();
     rogue.skip_own_checks_for_tests();
-    let bad = rogue.add_devices(&g, &[expiring], &only(&d1)).unwrap();
+    let bad = rogue.add_devices(&g, &expiring, NOW).unwrap().commit;
     for d in [&mut a2, &mut b1, &mut c1] {
         let r = d
             .apply_candidates(&g, core::slice::from_ref(&bad.commit))
@@ -878,6 +972,7 @@ fn only_the_answer_to_its_own_request_replaces_a_group() {
         mut b1,
         mut c1,
         g,
+        ..
     } = three();
     let missed = a2.self_update(&g).unwrap();
     settle(&mut [&mut a1, &mut a2, &mut b1], &g, &[missed.commit]);
@@ -910,6 +1005,7 @@ fn a_request_is_dropped_once_the_device_follows_again() {
         mut b1,
         mut c1,
         g,
+        ..
     } = three();
     let request = c1.rejoin_request(&g).unwrap();
     let update = b1.self_update(&g).unwrap();

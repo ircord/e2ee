@@ -23,6 +23,31 @@ pub struct RecordOpened {
     pub counter: u64,
     /// The record's JSON object (`docs/wire.md` 12.4).
     pub json: String,
+    /// The record's `deviceList` is behind the newest list of this account
+    /// this device checked, or missing: seal the record again.
+    pub list_stale: bool,
+}
+
+const DEVICE_LIST_FIELD: &str = "deviceList";
+
+/// The `deviceList` of a record's JSON object, decoded: `None` when the
+/// field is absent.
+fn record_list(map: &serde_json::Map<String, serde_json::Value>) -> Result<Option<Vec<u8>>> {
+    use base64::Engine as _;
+    let Some(v) = map.get(DEVICE_LIST_FIELD) else {
+        return Ok(None);
+    };
+    let text = v
+        .as_str()
+        .ok_or_else(|| malformed("account record", "deviceList is not text"))?;
+    base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .map(Some)
+        .map_err(|_| malformed("account record", "deviceList is not base64"))
+}
+
+fn counter_of(list: &[u8]) -> Option<u64> {
+    DeviceList::from_bytes(list).ok().map(|l| l.counter)
 }
 
 impl<S: Storage> Device<S> {
@@ -51,6 +76,7 @@ impl<S: Storage> Device<S> {
             groups: BTreeMap::new(),
             parts: PartBuffer::default(),
             record_counter: 0,
+            own: OwnList::new(false),
             mls: Vec::new(),
         };
         let mut device = Self::assemble(storage, state)?;
@@ -166,7 +192,7 @@ impl<S: Storage> Device<S> {
         Ok(())
     }
 
-    fn held_identity(&self) -> Result<&AccountIdentity> {
+    pub(super) fn held_identity(&self) -> Result<&AccountIdentity> {
         self.identity
             .as_ref()
             .ok_or(Error::State("this device does not hold the identity key"))
@@ -198,22 +224,52 @@ impl<S: Storage> Device<S> {
     /// highest this device has opened. Changes nothing on this device: it
     /// remembers a counter only from a record it opens, so open the record
     /// the server keeps once it accepted this one. Needs the identity key.
+    ///
+    /// The core sets the record's `deviceList` to the newest list of this
+    /// account it checked, unless the JSON carries a newer one, so that a
+    /// device added with the passkey starts from it (`docs/wire.md` 12.4).
     pub fn seal_account_record(&self, json: &str) -> Result<Vec<u8>> {
         let identity = self.held_identity()?;
         let counter = self.state.record_counter + 1;
         if counter > MAX_RECORD_COUNTER {
             return Err(Error::State("the account record counter is exhausted"));
         }
+        let json = self.with_own_list(json)?;
         let nonce = crate::codec::random()?;
         Ok(
-            AccountRecord::seal_with(identity, &self.state.account, counter, json, nonce)?
+            AccountRecord::seal_with(identity, &self.state.account, counter, &json, nonce)?
                 .to_bytes(),
         )
     }
 
+    /// The record's JSON with this device's newest own list in it.
+    fn with_own_list(&self, json: &str) -> Result<String> {
+        use base64::Engine as _;
+        let Some(own) = &self.state.own.list else {
+            return Ok(json.to_owned());
+        };
+        let Ok(mut map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json)
+        else {
+            // Not an object: sealing refuses it with the usual error.
+            return Ok(json.to_owned());
+        };
+        let carried = record_list(&map)?.as_deref().and_then(counter_of);
+        if carried.is_some_and(|c| Some(c) > counter_of(own)) {
+            return Ok(json.to_owned());
+        }
+        map.insert(
+            DEVICE_LIST_FIELD.into(),
+            base64::engine::general_purpose::STANDARD.encode(own).into(),
+        );
+        serde_json::to_string(&map).map_err(|e| malformed("account record", e.to_string()))
+    }
+
     /// Opens this account's record. Refuses one with a counter below the
     /// highest this device has seen, and remembers the counter. Needs the
-    /// identity key.
+    /// identity key. Anchors the record's `deviceList` as
+    /// `anchor_device_list` does, and refuses a record whose list is not
+    /// this account's under its key. `list_stale` says to seal the record
+    /// again, with this device's newer list.
     pub fn open_account_record(&mut self, bytes: &[u8]) -> Result<RecordOpened> {
         let identity = self.held_identity()?;
         let (counter, json) = open_record(
@@ -222,9 +278,21 @@ impl<S: Storage> Device<S> {
             self.state.record_counter,
             bytes,
         )?;
+        let map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&json).map_err(|e| malformed("account record", e.to_string()))?;
+        let carried = record_list(&map)?;
         self.transact(|d| {
             d.state.record_counter = d.state.record_counter.max(counter);
-            Ok(RecordOpened { counter, json })
+            if let Some(list) = &carried {
+                d.anchor(list)?;
+            }
+            let own = d.state.own.list.as_deref().and_then(counter_of);
+            let list_stale = own.is_some() && own > carried.as_deref().and_then(counter_of);
+            Ok(RecordOpened {
+                counter,
+                json,
+                list_stale,
+            })
         })
     }
 }

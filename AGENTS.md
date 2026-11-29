@@ -17,9 +17,9 @@ this file adds only what is particular to this repository.
   in the same change. Regenerate deterministic vectors with
   `cargo run -p ircord-e2ee --example generate-vectors --features test-vectors`;
   pass `test-vectors <name>...` to regenerate only some, because `dm.json`
-  and `handoff.json` get fresh keys each run. `state-v2.json` holds state
-  saved by an older core and is never regenerated; a new state format
-  keeps opening it.
+  and `handoff.json` get fresh keys each run. `state-v2.json` and
+  `state-v3.json` hold state saved by older cores and are never
+  regenerated; a new state format keeps opening them.
 - Never add the `wasm32-unknown-unknown` target or wasm-bindgen to a shared
   host toolchain. `tools/wasm.sh` runs in the container from
   `tools/wasm.Dockerfile` when the toolchain is missing. The
@@ -32,11 +32,15 @@ this file adds only what is particular to this repository.
   saved state (`Device::transact`). New operations go through it.
 - Each peer-supplied leaf passes `Device::check_leaf` (in a group commit
   or Welcome, `check_group_leaf`); a new path that accepts a leaf, a key
-  package or a commit must call it. A key package's device is the one its
-  certificate names, never the directory's label: every call that adds
-  key packages takes the devices the caller expects and passes them to
-  `check_key_packages`, which refuses any other (only `readmit`, whose
-  package the rejoin request binds, passes none).
+  package or a commit must call it.
+- Server answers go into the core as they arrived (`AccountAnswer`). No
+  public call takes a bare key package, a device list, or a set of devices
+  the caller concluded from server data: a parameter that carries such a
+  conclusion moves the security check into every client. A new path that
+  adds, removes or signs devices goes through admission
+  (`device/admission.rs`, [docs/wire.md](docs/wire.md) 7.4.5). Only
+  `readmit` takes a key package directly: the rejoin request's signature
+  binds it to a device already in the group.
 - Name a message's sender from the credential OpenMLS verified it against
   (`ProcessedMessage::credential`), never from the leaf index in the current
   tree: indexes are reused after removals, and past epochs still decrypt.
