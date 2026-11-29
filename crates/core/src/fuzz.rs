@@ -237,9 +237,12 @@ struct PasskeyFixture {
     identity: crate::AccountIdentity,
     wrap: Vec<u8>,
     record: Vec<u8>,
-    handoff_key: crate::HandoffKey,
     handoff: Vec<u8>,
+    device: crate::DeviceKey,
+    handover: Vec<u8>,
 }
+
+const HANDOFF_SEED: [u8; 32] = [5; 32];
 
 fn passkey_fixture() -> &'static PasskeyFixture {
     static FIXTURE: OnceLock<PasskeyFixture> = OnceLock::new();
@@ -266,28 +269,38 @@ fn passkey_fixture() -> &'static PasskeyFixture {
         )
         .expect("valid")
         .to_bytes();
-        let handoff_key = crate::HandoffKey::from_seed(&[5; 32]).expect("key");
+        let handoff_key = crate::HandoffKey::from_seed(&HANDOFF_SEED).expect("key");
         let handoff =
             crate::seal_handoff(&handoff_key.public_key(), b"credential", &SEED_PRF).expect("seal");
+        let device = crate::DeviceKey::from_seed(&[6; 32]);
+        let handover =
+            crate::passkey::seal_identity(&identity, &device.public_key()).expect("seal");
         PasskeyFixture {
             identity,
             wrap,
             record,
-            handoff_key,
             handoff,
+            device,
+            handover,
         }
     })
 }
 
-/// A passkey wrap, an account record and a passkey hand-off, as seeds.
-pub fn passkey_seeds() -> [Vec<u8>; 3] {
+/// A passkey wrap, an account record, a passkey hand-off and an identity
+/// handover, as seeds.
+pub fn passkey_seeds() -> [Vec<u8>; 4] {
     let f = passkey_fixture();
-    [f.wrap.clone(), f.record.clone(), f.handoff.clone()]
+    [
+        f.wrap.clone(),
+        f.record.clone(),
+        f.handoff.clone(),
+        f.handover.clone(),
+    ]
 }
 
-/// Passkey wraps, account records and passkey hand-offs on arbitrary bytes.
-/// Anything accepted re-encodes to what was parsed, and only the seed wrap
-/// and record open under the seed's keys.
+/// Passkey wraps, account records, passkey hand-offs and identity handovers
+/// on arbitrary bytes. Anything accepted re-encodes to what was parsed, and
+/// only the seeds open under the seeds' keys.
 pub fn passkey(data: &[u8]) {
     let f = passkey_fixture();
     if let Ok(wrap) = crate::PasskeyWrap::from_bytes(data) {
@@ -304,11 +317,13 @@ pub fn passkey(data: &[u8]) {
             assert_eq!(counter, 7);
         }
     }
-    if let Ok(unlock) = f.handoff_key.open(data) {
-        assert!(!unlock.credential_id.is_empty());
+    let key = crate::HandoffKey::from_seed(&HANDOFF_SEED).expect("key");
+    if let Ok(unlock) = key.open(data) {
+        assert_eq!(data, f.handoff, "only the sealed hand-off opens");
+        assert_eq!(unlock.credential_id, b"credential");
     }
-    let device = crate::DeviceKey::from_seed(&[6; 32]);
-    if let Ok(identity) = crate::passkey::open_identity(&device, &f.identity.public_key(), data) {
+    if let Ok(identity) = crate::passkey::open_identity(&f.device, &f.identity.public_key(), data) {
+        assert_eq!(data, f.handover, "only the sealed handover opens");
         assert_eq!(identity.public_key(), f.identity.public_key());
     }
 }

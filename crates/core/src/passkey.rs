@@ -410,9 +410,20 @@ pub(crate) fn open_record(
 
 /// What a passkey prompt produced: the credential ID and its PRF output.
 #[derive(Clone, PartialEq, Eq)]
+///
+/// The PRF output stays inside: a hand-off is not authenticated as to its
+/// sender, so its output may only open a wrap the server stores
+/// (`Device::create_from_handoff`, `Device::unlock_with_handoff`), never
+/// seal a new one (`docs/wire.md` 12.5).
 pub struct PasskeyUnlock {
     pub credential_id: Vec<u8>,
-    pub prf: Zeroizing<[u8; PRF_LEN]>,
+    prf: Zeroizing<[u8; PRF_LEN]>,
+}
+
+impl PasskeyUnlock {
+    pub(crate) fn prf(&self) -> &[u8; PRF_LEN] {
+        &self.prf
+    }
 }
 
 impl core::fmt::Debug for PasskeyUnlock {
@@ -457,7 +468,9 @@ impl HandoffKey {
     }
 
     /// Opens what the page sealed to this key.
-    pub fn open(&self, sealed: &[u8]) -> Result<PasskeyUnlock> {
+    /// Opens what the page sealed to this key. Takes the key: an app opens
+    /// at most one hand-off per key pair (`docs/wire.md` 12.5).
+    pub fn open(self, sealed: &[u8]) -> Result<PasskeyUnlock> {
         const WHAT: &str = "passkey hand-off";
         let mut r = Reader::new(WHAT, sealed);
         if r.u8()? != PASSKEY_VERSION {
@@ -507,14 +520,22 @@ pub fn seal_handoff(
     let prf = prf_bytes(prf)?;
     let mut w = Writer::new();
     w.fixed(prf).opaque16(credential_id);
-    let plain = Zeroizing::new(w.finish());
+    seal_handoff_raw(public_key, &Zeroizing::new(w.finish()))
+}
+
+/// Seals hand-off content without checking it, for the vectors' refused
+/// cases.
+pub(crate) fn seal_handoff_raw(
+    public_key: &[u8; HANDOFF_KEY_LEN],
+    plain: &[u8],
+) -> Result<Vec<u8>> {
     let sealed = RustCrypto::default()
         .hpke_seal(
             HPKE,
             public_key,
             HANDOFF_INFO,
             &handoff_aad(public_key),
-            &plain,
+            plain,
         )
         .map_err(|_| malformed("hand-off key", "not an X25519 public key"))?;
     let enc = sealed.kem_output.as_slice();
@@ -539,14 +560,25 @@ fn identity_aad(identity_key: &[u8; 32], device_key: &[u8; 32]) -> Vec<u8> {
 /// approval's handover (`docs/wire.md` 3.2.1): HPKE to the X25519 form of
 /// the Ed25519 key that the certificate request names.
 pub(crate) fn seal_identity(identity: &AccountIdentity, device_key: &[u8; 32]) -> Result<Vec<u8>> {
+    seal_identity_raw(&identity.seed(), &identity.public_key(), device_key)
+}
+
+/// Seals `seed` with `identity_key` in the associated data. Callers make
+/// sure the two belong together; the vectors use this for a handover whose
+/// seed is not of the key it names.
+pub(crate) fn seal_identity_raw(
+    seed: &[u8; SEED_LEN],
+    identity_key: &[u8; 32],
+    device_key: &[u8; 32],
+) -> Result<Vec<u8>> {
     let recipient = x25519_public(device_key)?;
     let sealed = RustCrypto::default()
         .hpke_seal(
             HPKE,
             &recipient,
             IDENTITY_INFO,
-            &identity_aad(&identity.public_key(), device_key),
-            identity.seed().as_ref(),
+            &identity_aad(identity_key, device_key),
+            seed,
         )
         .map_err(|_| malformed("device key", "not an X25519 public key"))?;
     let mut w = Writer::new();
@@ -639,6 +671,39 @@ mod tests {
     }
 
     #[test]
+    fn parsers_refuse_credential_ids_out_of_bounds() {
+        let identity = AccountIdentity::from_seed(&[1; 32]);
+        let good = PasskeyWrap::seal(&identity, "alice", b"c", &PRF)
+            .unwrap()
+            .to_bytes();
+        // version 0, account 1..7, key 7..39, credential 39..42, then the rest.
+        for len in [0usize, 1024] {
+            let mut bytes = good[..39].to_vec();
+            bytes.extend_from_slice(&(len as u16).to_be_bytes());
+            bytes.extend(core::iter::repeat_n(7, len));
+            bytes.extend_from_slice(&good[42..]);
+            assert!(PasskeyWrap::from_bytes(&bytes).is_err(), "{len} bytes");
+        }
+        for len in [0usize, 1024] {
+            let mut plain = PRF.to_vec();
+            plain.extend_from_slice(&(len as u16).to_be_bytes());
+            plain.extend(core::iter::repeat_n(7, len));
+            let key = HandoffKey::from_seed(&[9; 32]).unwrap();
+            let sealed = seal_handoff_raw(&key.public_key(), &plain).unwrap();
+            assert!(key.open(&sealed).is_err(), "{len} bytes");
+        }
+    }
+
+    #[test]
+    fn a_handover_of_another_seed_is_refused() {
+        let identity = AccountIdentity::from_seed(&[1; 32]);
+        let device = DeviceKey::from_seed(&[2; 32]);
+        let sealed =
+            seal_identity_raw(&[4; 32], &identity.public_key(), &device.public_key()).unwrap();
+        assert!(open_identity(&device, &identity.public_key(), &sealed).is_err());
+    }
+
+    #[test]
     fn credential_ids_are_bounded() {
         let identity = AccountIdentity::from_seed(&[1; 32]);
         assert!(PasskeyWrap::seal(&identity, "alice", b"", &PRF).is_err());
@@ -725,16 +790,17 @@ mod tests {
 
     #[test]
     fn a_handoff_opens_only_with_its_key() {
-        let key = HandoffKey::generate().unwrap();
+        let key = HandoffKey::from_seed(&[9; 32]).unwrap();
         let sealed = seal_handoff(&key.public_key(), b"cred", &PRF).unwrap();
         let opened = key.open(&sealed).unwrap();
         assert_eq!(opened.credential_id, b"cred");
-        assert_eq!(*opened.prf, PRF);
+        assert_eq!(*opened.prf(), PRF);
         let other = HandoffKey::generate().unwrap();
         assert!(other.open(&sealed).is_err());
         for i in 0..sealed.len() {
             let mut bad = sealed.clone();
             bad[i] ^= 1;
+            let key = HandoffKey::from_seed(&[9; 32]).unwrap();
             assert!(key.open(&bad).is_err(), "byte {i}");
         }
         assert_eq!(

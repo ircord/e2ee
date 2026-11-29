@@ -345,14 +345,77 @@ fn a_handoff_carries_the_passkey_output_to_the_app() {
         PasskeyWrap::from_bytes(&wrap).unwrap().credential_id,
         unlock.credential_id
     );
-    let app = Device::create_from_passkey(
+    let app = Device::create_from_handoff(
         MemoryStorage::new(),
         "alice",
         &wrap,
-        unlock.prf.as_ref(),
+        &unlock,
         alice.identity_key().unwrap(),
     )
     .unwrap();
     assert!(app.holds_identity());
     assert!(HandoffKey::generate().unwrap().open(&sealed).is_err());
+
+    // The wrap must be of the hand-off's passkey.
+    let other_wrap = alice.seal_passkey_wrap(b"credential-2", &PRF).unwrap();
+    assert!(
+        Device::create_from_handoff(
+            MemoryStorage::new(),
+            "alice",
+            &other_wrap,
+            &unlock,
+            alice.identity_key().unwrap(),
+        )
+        .is_err()
+    );
+    // A device waiting for a code can use a hand-off too.
+    let mut waiting = Device::create_device(MemoryStorage::new(), "alice").unwrap();
+    waiting
+        .unlock_with_handoff(&wrap, &unlock, alice.identity_key().unwrap())
+        .unwrap();
+    assert!(waiting.holds_identity());
+}
+
+#[test]
+fn two_holders_signing_at_once_converge_on_one_device_list() {
+    let mut alice = account("alice");
+    let mut laptop = from_passkey(&alice);
+    let mut bob = account("bob");
+    bob.pin_identity("alice", alice.identity_key().unwrap())
+        .unwrap();
+    let first = alice.sign_device_list(&[alice.device_id()]).unwrap();
+    for d in [&mut laptop, &mut bob] {
+        d.check_device_list(&first).unwrap();
+    }
+    alice.check_device_list(&first).unwrap();
+
+    // At the same time, Alice approves a phone and the laptop adds itself:
+    // both sign counter 2.
+    let phone = Device::create_device(MemoryStorage::new(), "alice").unwrap();
+    let alices = alice
+        .sign_device_list(&[alice.device_id(), phone.device_id()])
+        .unwrap();
+    let laptops = laptop
+        .sign_device_list(&[alice.device_id(), laptop.device_id()])
+        .unwrap();
+    assert_eq!(DeviceList::from_bytes(&alices).unwrap().counter, 2);
+    assert_eq!(DeviceList::from_bytes(&laptops).unwrap().counter, 2);
+
+    // The server keeps the first it received, Alice's, and refuses the
+    // laptop's. Every device reads the server's list, and the laptop signs
+    // its change again on top of it.
+    for d in [&mut alice, &mut laptop, &mut bob] {
+        d.check_device_list(&alices).unwrap();
+    }
+    let merged = laptop
+        .sign_device_list(&[alice.device_id(), phone.device_id(), laptop.device_id()])
+        .unwrap();
+    assert_eq!(DeviceList::from_bytes(&merged).unwrap().counter, 3);
+    for d in [&mut alice, &mut laptop, &mut bob] {
+        let checked = d.check_device_list(&merged).unwrap();
+        assert_eq!(checked.counter, 3);
+        assert_eq!(checked.devices.len(), 3);
+    }
+    // The losing list stays refused once a newer one was seen.
+    assert!(bob.check_device_list(&laptops).is_err());
 }

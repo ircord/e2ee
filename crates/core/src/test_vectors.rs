@@ -1306,35 +1306,36 @@ fn passkey(v: &Value) -> R<usize> {
 }
 
 fn handoff(v: &Value) -> R<usize> {
-    let key = HandoffKey::from_seed(&unhex32(str_field(v, "recipient_seed")?)?)
-        .map_err(|e| e.to_string())?;
-    check(
-        hex(&key.public_key()) == str_field(v, "public_key")?,
-        || "public key differs".into(),
-    )?;
+    let seed = unhex32(str_field(v, "recipient_seed")?)?;
+    // A hand-off key opens one hand-off: a fresh copy for each.
+    let fresh = || HandoffKey::from_seed(&seed).map_err(|e| e.to_string());
+    let public = fresh()?.public_key();
+    check(hex(&public) == str_field(v, "public_key")?, || {
+        "public key differs".into()
+    })?;
     let mut n = 0;
     for case in list(v, "valid")? {
         let (credential_id, prf) = (
             unhex(str_field(case, "credential_id")?)?,
             unhex(str_field(case, "prf")?)?,
         );
-        let opened = key
+        let opened = fresh()?
             .open(&unhex(str_field(case, "sealed")?)?)
             .map_err(|e| e.to_string())?;
         check(
-            opened.credential_id == credential_id && opened.prf.as_slice() == prf,
+            opened.credential_id == credential_id && opened.prf().as_slice() == prf,
             || "opened hand-off differs".into(),
         )?;
         // This build seals too, and the other key opens it.
-        let again = crate::seal_handoff(&key.public_key(), &credential_id, &prf)
-            .map_err(|e| e.to_string())?;
-        let reopened = key.open(&again).map_err(|e| e.to_string())?;
+        let again =
+            crate::seal_handoff(&public, &credential_id, &prf).map_err(|e| e.to_string())?;
+        let reopened = fresh()?.open(&again).map_err(|e| e.to_string())?;
         check(reopened == opened, || "resealed hand-off differs".into())?;
         n += 1;
     }
     for case in list(v, "invalid")? {
         check(
-            key.open(&unhex(str_field(case, "sealed")?)?).is_err(),
+            fresh()?.open(&unhex(str_field(case, "sealed")?)?).is_err(),
             || format!("opened: {}", str_field(case, "why").unwrap_or("")),
         )?;
         n += 1;
@@ -1662,6 +1663,25 @@ fn gen_handoff() -> Value {
         case("trailing bytes", &trailing),
         case("unknown version", &version),
         case("sealed to another key", &elsewhere),
+        case(
+            "empty credential id",
+            &crate::passkey::seal_handoff_raw(&key.public_key(), &{
+                let mut c = prf.to_vec();
+                c.extend_from_slice(&[0, 0]);
+                c
+            })
+            .expect("seal"),
+        ),
+        case(
+            "credential id of 1024 bytes",
+            &crate::passkey::seal_handoff_raw(&key.public_key(), &{
+                let mut c = prf.to_vec();
+                c.extend_from_slice(&1024u16.to_be_bytes());
+                c.extend(core::iter::repeat_n(7u8, 1024));
+                c
+            })
+            .expect("seal"),
+        ),
     ];
     let identity = AccountIdentity::from_seed(&[1; 32]);
     let device_seed: [u8; 32] = core::array::from_fn(|i| 0x60 + i as u8);
@@ -1685,6 +1705,18 @@ fn gen_handoff() -> Value {
         ident_case("truncated", &handover[..80], right),
         ident_case("sealed to another device", &elsewhere, right),
         ident_case("another identity key expected", &handover, wrong),
+        ident_case("trailing bytes", &[&handover[..], &[0]].concat(), right),
+        ident_case(
+            "unknown version",
+            &[&[2u8][..], &handover[1..]].concat(),
+            right,
+        ),
+        ident_case(
+            "the seed is not of the identity key it names",
+            &crate::passkey::seal_identity_raw(&[2; 32], &right, &device.public_key())
+                .expect("seal"),
+            right,
+        ),
     ];
     json!({
         "recipient_seed": hex(&seed),

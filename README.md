@@ -20,12 +20,13 @@ for groups of up to 32 accounts (with a title and admins inside MLS), the
 ordering rule that settles competing commits on every device alike, rejoin
 requests, the message envelope with splitting at the IRC tag budget,
 payloads, security codes for verification, the handshake objects the
-backends carry over IRC, and a storage interface. Every approved device
-holds the account's identity key. A person can also add a device with a
-passkey instead of a code from another device: the identity key, sealed
-under a secret only that passkey produces (the WebAuthn PRF extension), is
-the one thing a server may store, and only when the person turns it on.
-There is no recovery key, no message backup and no history archive.
+backends carry over IRC, and a storage interface. A device approved by
+this version also receives the account's identity key. A person can add a
+device with a passkey instead of a code from another device: the identity
+key sealed under a secret only that passkey produces (the WebAuthn PRF
+extension), and an account record sealed under the identity key, are what
+a server may store, and only when the person turns a passkey on. There is
+no recovery key, no message backup and no history archive.
 Two IRCord servers signed in to one account are detected, not supported.
 
 The wire format is specified in [docs/wire.md](docs/wire.md).
@@ -99,9 +100,11 @@ Adding a device with a passkey (`docs/wire.md` section 12):
 const wrap = device.sealPasskeyWrap(credentialId, prf);   // store on the server
 // On a new device, after one passkey prompt:
 const added = E2eeDevice.createFromPasskey(store, "alice", wrap, prf, directoryIdentityKey);
-// A desktop app hands its one-time key to the browser page and opens the result.
-const key = new E2eeHandoffKey();                         // key.publicKey goes in the page address
-const { credentialId, prf } = key.open(sealedFromThePage); // the page called sealHandoff()
+// A desktop app hands its one-time key to the browser page and opens the
+// result once. The output only opens a wrap; it never seals one.
+const key = new E2eeHandoffKey();                    // key.publicKey goes in the page address
+const unlock = key.open(sealedFromThePage);          // the page called sealHandoff()
+const app = E2eeDevice.createFromHandoff(store, "alice", wrapOf(unlock.credentialId), unlock, directoryIdentityKey);
 ```
 
 Errors are thrown as `Error` objects with a `code`, such as

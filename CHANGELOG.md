@@ -19,9 +19,10 @@
   identity key under the passkey's PRF output for the server to store,
   creates a device from it, keeps an account record of verified people and
   encrypted conversations, and hands the passkey's output from a browser
-  page to a desktop app sealed to the app's key. Every approved device now
-  holds the identity key (the code approval hands it over too), so losing
-  the first device no longer ends adding devices. Wire specification
+  page to a desktop app sealed to the app's key. A device approved by this
+  version also receives the identity key, sealed to that device, so losing
+  the first device no longer ends adding devices; devices that hold it
+  converge when two of them sign a device list at once. Wire specification
   version 3; device state of versions 1 and 2 opens as it is.
 
 ### Fixed

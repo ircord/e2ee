@@ -4,8 +4,18 @@
 
 use super::*;
 use crate::passkey::{
-    AccountRecord, MAX_RECORD_COUNTER, PasskeyWrap, open_identity, open_record, seal_identity,
+    AccountRecord, MAX_RECORD_COUNTER, PasskeyUnlock, PasskeyWrap, open_identity, open_record,
+    seal_identity,
 };
+
+fn check_handoff_wrap(wrap: &[u8], unlock: &PasskeyUnlock) -> Result<()> {
+    if PasskeyWrap::from_bytes(wrap)?.credential_id != unlock.credential_id {
+        return Err(Error::Passkey(
+            "the wrap is of another passkey than the hand-off",
+        ));
+    }
+    Ok(())
+}
 
 /// An account record, opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +57,32 @@ impl<S: Storage> Device<S> {
         device.unlock(wrap, prf, identity_key)?;
         device.persist()?;
         Ok(device)
+    }
+
+    /// Sets up a device from a passkey prompt that a browser page handed to
+    /// this desktop app (`docs/wire.md` 12.5), as `create_from_passkey`
+    /// does. The wrap must be of the hand-off's credential ID.
+    pub fn create_from_handoff(
+        storage: S,
+        account: &str,
+        wrap: &[u8],
+        unlock: &PasskeyUnlock,
+        identity_key: [u8; 32],
+    ) -> Result<Self> {
+        check_handoff_wrap(wrap, unlock)?;
+        Self::create_from_passkey(storage, account, wrap, unlock.prf(), identity_key)
+    }
+
+    /// `unlock_with_passkey` with a passkey prompt that a browser page
+    /// handed to this desktop app.
+    pub fn unlock_with_handoff(
+        &mut self,
+        wrap: &[u8],
+        unlock: &PasskeyUnlock,
+        identity_key: [u8; 32],
+    ) -> Result<()> {
+        check_handoff_wrap(wrap, unlock)?;
+        self.unlock_with_passkey(wrap, unlock.prf(), identity_key)
     }
 
     /// Takes the identity key from a passkey's copy on a device that lacks

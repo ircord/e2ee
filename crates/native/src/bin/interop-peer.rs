@@ -93,15 +93,15 @@ fn handle(
         }
         "add_from_handoff" => {
             let key = handoff
-                .as_ref()
+                .take()
                 .ok_or(("no hand-off key yet".to_string(), "request"))?;
             let unlock = key.open(&bytes("sealed")?).map_err(core)?;
             let identity_key = key32(field(req, "identity_key").map_err(bad)?).map_err(bad)?;
-            let added = Device::create_from_passkey(
+            let added = Device::create_from_handoff(
                 MemoryStorage::new(),
                 field(req, "account").map_err(bad)?,
                 &bytes("wrap")?,
-                unlock.prf.as_ref(),
+                &unlock,
                 identity_key,
             )
             .map_err(core)?;

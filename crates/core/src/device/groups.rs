@@ -710,8 +710,13 @@ impl<S: Storage> Device<S> {
     }
 
     /// Signs this account's device list: the given devices, with a counter
-    /// one above the highest seen. Needs the identity key.
-    pub fn sign_device_list(&mut self, devices: &[DeviceId]) -> Result<Vec<u8>> {
+    /// one above the highest seen. Needs the identity key. Changes nothing
+    /// on this device: it records a list only through `check_device_list`,
+    /// so check the list the server keeps once it accepted this one. When
+    /// another device signed the same counter first, the server refuses this
+    /// list; read and check the server's, then sign again on top of it
+    /// (`docs/wire.md` 3.3).
+    pub fn sign_device_list(&self, devices: &[DeviceId]) -> Result<Vec<u8>> {
         let identity = self
             .identity
             .as_ref()
@@ -722,13 +727,7 @@ impl<S: Storage> Device<S> {
             .trust
             .device_list(&account)
             .map_or(1, |l| l.counter + 1);
-        let list = DeviceList::sign(identity, &account, counter, devices)?;
-        self.transact(|d| {
-            d.state
-                .trust
-                .see_list(&account, list.counter, list.digest())?;
-            Ok(list.to_bytes())
-        })
+        Ok(DeviceList::sign(identity, &account, counter, devices)?.to_bytes())
     }
 
     /// Checks a signed device list against the pinned identity key and the

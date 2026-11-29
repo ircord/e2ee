@@ -1,6 +1,6 @@
 # Fuzzing
 
-Nine targets, one per parser, each calling the matching check in
+Nine targets, each calling the matching check in
 `crates/core/src/fuzz.rs`:
 
 | Target | Input |
@@ -13,7 +13,7 @@ Nine targets, one per parser, each calling the matching check in
 | `handshake` | a handshake line's tag value, or any handshake object |
 | `group_device` | bytes given to a device in a group as a candidate commit, a Welcome, a rejoin request and a device list |
 | `file` | a downloaded encrypted file, a file key and a group id as text |
-| `passkey` | a passkey wrap, an account record or a passkey hand-off |
+| `passkey` | a passkey wrap, an account record, a passkey hand-off or an identity handover |
 
 They need nightly Rust and [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz):
 

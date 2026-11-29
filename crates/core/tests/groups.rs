@@ -574,6 +574,11 @@ fn device_lists_only_move_forward_and_name_stale_devices() {
     } = three();
     let a2_id = a2.device_id();
     let v1 = a1.sign_device_list(&[a1.device_id(), a2_id]).unwrap();
+    // Signing records nothing: the device moves on once it checks the list
+    // the server kept.
+    let again = a1.sign_device_list(&[a1.device_id()]).unwrap();
+    assert_eq!(DeviceList::from_bytes(&again).unwrap().counter, 1);
+    a1.check_device_list(&v1).unwrap();
     let v2 = a1.sign_device_list(&[a1.device_id()]).unwrap();
     // Bob sees the newest list first; the older one is refused.
     let checked = b1.check_device_list(&v2).unwrap();
@@ -591,7 +596,7 @@ fn device_lists_only_move_forward_and_name_stale_devices() {
     assert!(b1.check_device_list(&v1).is_err());
     assert!(b1.check_device_list(&v2).is_ok());
     // A list from another identity is an identity change.
-    let mut other = account("alice");
+    let other = account("alice");
     let forged = other.sign_device_list(&[other.device_id()]).unwrap();
     assert!(matches!(
         b1.check_device_list(&forged),

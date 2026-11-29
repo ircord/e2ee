@@ -168,7 +168,7 @@ struct State {
     trust: TrustStore,
     groups: BTreeMap<Vec<u8>, GroupMeta>,
     parts: PartBuffer,
-    /// The highest account record counter this device has seen or written
+    /// The highest account record counter this device has opened
     /// (`docs/wire.md` 12.4).
     record_counter: u64,
     mls: Vec<(Vec<u8>, Vec<u8>)>,

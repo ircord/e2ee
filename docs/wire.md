@@ -215,6 +215,14 @@ under `identity_key`.
 
 A device holding the identity key signs a new list, with the counter one
 above the highest it has seen, whenever a device is approved or signed out.
+From version 3 several devices hold the identity key (3.2.1), so two of
+them can sign the same counter at once. They converge by this rule: the
+server keeps a list only in place of one with a lower counter. Signing a
+list records nothing on the signing device; it records a list only by
+checking it, like any receiver, once it reads it back as the server's
+newest. When the server refuses its list, the device reads the newest
+list, checks it, and signs the next counter with its own change applied on
+top.
 A receiver checks the list against its pin for the account (section 4) and
 remembers the highest counter per account and a digest of that list. It MUST
 refuse a list with a lower counter, and one with the same counter but other
@@ -1106,7 +1114,9 @@ app's public key, from the page address in a process list or the browser's
 history, can seal a hand-off of their own to it. Therefore:
 
 - The app accepts at most one hand-off for each key pair and forgets the
-  key pair after it, or after a few minutes.
+  key pair after it, or after a few minutes. The core's key pair opens
+  once.
+- The core keeps a hand-off's output inside: it only opens a wrap.
 - The app uses the output of a hand-off only to open a wrap that the
   server stores (12.3). A forged output then opens nothing.
 - The app MUST NOT seal a wrap (12.2) under the output of a hand-off: a
@@ -1124,6 +1134,8 @@ history, can seal a hand-off of their own to it. Therefore:
   encrypted conversations added since, until a device of the account that
   saw the newer one writes it again. Devices that saw a newer one refuse
   it.
+- Serve either of two records written with the same counter: devices may
+  differ until one of them writes the next.
 - Serve a wrap of an older identity: refused (12.3).
 - Read a wrap, the record, or the PRF output, or add a device: no, unless
   it serves altered pages (section 1).

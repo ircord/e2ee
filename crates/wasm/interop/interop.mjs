@@ -141,13 +141,17 @@ ok(added.holdsIdentity && added.identityKey === hex(alice.identityKey), "native 
 ok(added.credential === hex(cred), "native opened the wasm hand-off");
 
 const key = new wasm.E2eeHandoffKey();
-const back = key.open(unhex(await native("seal_handoff", {
+const sealedBack = unhex(await native("seal_handoff", {
   public_key: hex(key.publicKey), credential: hex(cred), prf: hex(prf),
-})));
-ok(hex(back.credentialId) === hex(cred) && hex(back.prf) === hex(prf), "wasm opened the native hand-off");
+}));
+const back = key.open(sealedBack);
+ok(hex(back.credentialId) === hex(cred), "wasm opened the native hand-off");
+ok(back.prf === undefined, "the hand-off's output stays inside the core");
+assert.throws(() => key.open(sealedBack));
+checks++;
 const bobKey = unhex(await native("identity_key"));
 const bobWrap = unhex(await native("passkey_wrap", { credential: hex(cred), prf: hex(prf) }));
-const bobLaptop = wasm.E2eeDevice.createFromPasskey(memoryStore(), "bob", bobWrap, back.prf, bobKey);
+const bobLaptop = wasm.E2eeDevice.createFromHandoff(memoryStore(), "bob", bobWrap, back, bobKey);
 ok(bobLaptop.holdsIdentity && hex(bobLaptop.identityKey) === hex(bobKey), "wasm added a device from the native wrap");
 const record = bobLaptop.openAccountRecord(unhex(await native("account_record", { json: '{"verified":[]}' })));
 ok(record.counter === 1 && record.json === '{"verified":[]}', "wasm opened the native account record");

@@ -291,6 +291,22 @@ impl E2eeDevice {
             .map_err(to_js)
     }
 
+    /// `createFromPasskey` with a passkey prompt that a browser page handed
+    /// to this app (`E2eeHandoffKey.open`). The wrap must be of its passkey.
+    #[wasm_bindgen(js_name = createFromHandoff)]
+    pub fn create_from_handoff(
+        store: StateStore,
+        account: &str,
+        wrap: &[u8],
+        unlock: &E2eePasskeyUnlock,
+        identity_key: &[u8],
+    ) -> Result<E2eeDevice, JsValue> {
+        let identity_key = key32("identity key", identity_key)?;
+        Device::create_from_handoff(JsStorage(store), account, wrap, &unlock.inner, identity_key)
+            .map(|inner| Self { inner })
+            .map_err(to_js)
+    }
+
     /// Opens the device whose state `store.load()` returns.
     pub fn open(store: StateStore) -> Result<E2eeDevice, JsValue> {
         Device::open(JsStorage(store))
@@ -372,6 +388,21 @@ impl E2eeDevice {
         let identity_key = key32("identity key", identity_key)?;
         self.inner
             .unlock_with_passkey(wrap, prf, identity_key)
+            .map_err(to_js)
+    }
+
+    /// `unlockWithPasskey` with a passkey prompt that a browser page handed
+    /// to this app.
+    #[wasm_bindgen(js_name = unlockWithHandoff)]
+    pub fn unlock_with_handoff(
+        &mut self,
+        wrap: &[u8],
+        unlock: &E2eePasskeyUnlock,
+        identity_key: &[u8],
+    ) -> Result<(), JsValue> {
+        let identity_key = key32("identity key", identity_key)?;
+        self.inner
+            .unlock_with_handoff(wrap, &unlock.inner, identity_key)
             .map_err(to_js)
     }
 
@@ -996,12 +1027,29 @@ impl E2eeHandoffKey {
         self.inner.public_key().to_vec()
     }
 
-    /// Opens what the page sealed: `{ credentialId, prf }`.
-    pub fn open(&self, sealed: &[u8]) -> Result<JsValue, JsValue> {
-        let u = self.inner.open(sealed).map_err(to_js)?;
-        Ok(Obj::new()
-            .set("credentialId", bytes(&u.credential_id))
-            .set("prf", bytes(u.prf.as_ref()))
-            .done())
+    /// Opens what the page sealed. Frees the key: an app opens one
+    /// hand-off per key pair. The passkey's output stays inside the result,
+    /// which only `E2eeDevice.createFromHandoff` and `unlockWithHandoff`
+    /// take: a hand-off may open a wrap, never seal one.
+    pub fn open(self, sealed: &[u8]) -> Result<E2eePasskeyUnlock, JsValue> {
+        self.inner
+            .open(sealed)
+            .map(|inner| E2eePasskeyUnlock { inner })
+            .map_err(to_js)
+    }
+}
+
+/// A passkey prompt's result that a page handed to this app.
+#[wasm_bindgen]
+pub struct E2eePasskeyUnlock {
+    inner: ircord_e2ee::PasskeyUnlock,
+}
+
+#[wasm_bindgen]
+impl E2eePasskeyUnlock {
+    /// The passkey's credential ID, to pick its wrap.
+    #[wasm_bindgen(getter, js_name = credentialId)]
+    pub fn credential_id(&self) -> Vec<u8> {
+        self.inner.credential_id.clone()
     }
 }
