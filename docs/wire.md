@@ -222,7 +222,9 @@ list records nothing on the signing device; it records a list only by
 checking it, like any receiver, once it reads it back as the server's
 newest. When the server refuses its list, the device reads the newest
 list, checks it, and signs the next counter with its own change applied on
-top.
+top. A device that the newest list no longer names was signed out: it
+signs no list and tells the person, and a pending approval it was making
+fails.
 A receiver checks the list against its pin for the account (section 4) and
 remembers the highest counter per account and a digest of that list. It MUST
 refuse a list with a lower counter, and one with the same counter but other

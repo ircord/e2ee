@@ -903,9 +903,13 @@ impl E2eeDevice {
     }
 
     /// Signs this account's device list from device ids in hex. Needs the
-    /// identity key.
+    /// identity key. Changes nothing on this device: after the server
+    /// accepts the list, check the list it keeps (`checkDeviceList`); when
+    /// the server refuses it, read and check the server's list and sign
+    /// again on top of it. A device the newest list no longer names was
+    /// signed out and signs no list (`docs/wire.md` 3.3).
     #[wasm_bindgen(js_name = signDeviceList)]
-    pub fn sign_device_list(&mut self, device_ids: &Array) -> Result<Vec<u8>, JsValue> {
+    pub fn sign_device_list(&self, device_ids: &Array) -> Result<Vec<u8>, JsValue> {
         let ids = strings(device_ids)?
             .iter()
             .map(|s| DeviceId::from_hex(s).map_err(to_js))

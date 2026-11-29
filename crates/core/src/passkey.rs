@@ -409,12 +409,12 @@ pub(crate) fn open_record(
 }
 
 /// What a passkey prompt produced: the credential ID and its PRF output.
-#[derive(Clone, PartialEq, Eq)]
 ///
 /// The PRF output stays inside: a hand-off is not authenticated as to its
 /// sender, so its output may only open a wrap the server stores
 /// (`Device::create_from_handoff`, `Device::unlock_with_handoff`), never
 /// seal a new one (`docs/wire.md` 12.5).
+#[derive(Clone, PartialEq, Eq)]
 pub struct PasskeyUnlock {
     pub credential_id: Vec<u8>,
     prf: Zeroizing<[u8; PRF_LEN]>,
@@ -467,7 +467,6 @@ impl HandoffKey {
         self.public
     }
 
-    /// Opens what the page sealed to this key.
     /// Opens what the page sealed to this key. Takes the key: an app opens
     /// at most one hand-off per key pair (`docs/wire.md` 12.5).
     pub fn open(self, sealed: &[u8]) -> Result<PasskeyUnlock> {

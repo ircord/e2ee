@@ -714,7 +714,9 @@ impl<S: Storage> Device<S> {
     /// on this device: it records a list only through `check_device_list`,
     /// so check the list the server keeps once it accepted this one. When
     /// another device signed the same counter first, the server refuses this
-    /// list; read and check the server's, then sign again on top of it
+    /// list; read and check the server's, then sign again on top of it. A
+    /// device that the newest list no longer names was signed out: it signs
+    /// no list, and a pending approval it was making fails
     /// (`docs/wire.md` 3.3).
     pub fn sign_device_list(&self, devices: &[DeviceId]) -> Result<Vec<u8>> {
         let identity = self
