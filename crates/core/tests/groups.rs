@@ -574,6 +574,11 @@ fn device_lists_only_move_forward_and_name_stale_devices() {
     } = three();
     let a2_id = a2.device_id();
     let v1 = a1.sign_device_list(&[a1.device_id(), a2_id]).unwrap();
+    // Signing records nothing: the device moves on once it checks the list
+    // the server kept.
+    let again = a1.sign_device_list(&[a1.device_id()]).unwrap();
+    assert_eq!(DeviceList::from_bytes(&again).unwrap().counter, 1);
+    a1.check_device_list(&v1).unwrap();
     let v2 = a1.sign_device_list(&[a1.device_id()]).unwrap();
     // Bob sees the newest list first; the older one is refused.
     let checked = b1.check_device_list(&v2).unwrap();
@@ -591,7 +596,7 @@ fn device_lists_only_move_forward_and_name_stale_devices() {
     assert!(b1.check_device_list(&v1).is_err());
     assert!(b1.check_device_list(&v2).is_ok());
     // A list from another identity is an identity change.
-    let mut other = account("alice");
+    let other = account("alice");
     let forged = other.sign_device_list(&[other.device_id()]).unwrap();
     assert!(matches!(
         b1.check_device_list(&forged),
@@ -708,8 +713,8 @@ fn a_phase_1_state_opens_and_keeps_its_dm() {
     assert_eq!(state[0], 1, "a format 1 state");
     let mut bob = Device::open(MemoryStorage::with_state(state)).unwrap();
     let joined = bob.join_dm(&unhex(&v["steps"][0]["welcome"])).unwrap();
-    assert_eq!(bob.export_state()[0], 2, "saved as format 2");
-    // Saved again, it is format 2 and opens.
+    assert_eq!(bob.export_state()[0], 3, "saved as format 3");
+    // Saved again, it is format 3 and opens.
     let again = Device::open(MemoryStorage::with_state(bob.export_state().to_vec())).unwrap();
     assert_eq!(again.groups(), vec![(joined.group_id, "alice".to_owned())]);
     assert!(!again.is_group(&again.groups()[0].0).unwrap());

@@ -10,10 +10,11 @@ use serde_json::{Value, json};
 
 use crate::codec::hex;
 use crate::handshake::{self, ObjectKind};
+use crate::passkey::{AccountRecord, PasskeyWrap, open_identity, open_record, seal_identity};
 use crate::{
     AccountIdentity, Admin, Body, CertificateRequest, Device, DeviceCertificate, DeviceId,
-    DeviceKey, DeviceList, Envelope, GroupIdBytes, GroupSettings, MemoryStorage, Payload, Received,
-    RejoinRequest, SecurityCode,
+    DeviceKey, DeviceList, Envelope, GroupIdBytes, GroupSettings, HandoffKey, MemoryStorage,
+    Payload, Received, RejoinRequest, SecurityCode,
 };
 
 /// The vector files, by name. `run` takes one of these names.
@@ -28,6 +29,9 @@ pub const FILES: &[&str] = &[
     "group-ids",
     "files",
     "dm",
+    "passkey",
+    "handoff",
+    "state-v2",
 ];
 
 type R<T> = core::result::Result<T, String>;
@@ -86,6 +90,9 @@ pub fn run(name: &str, json: &str) -> R<usize> {
         "group-ids" => group_ids(&v),
         "files" => files(&v),
         "dm" => dm(&v),
+        "passkey" => passkey(&v),
+        "handoff" => handoff(&v),
+        "state-v2" => state_v2(&v),
         _ => Err(format!("unknown vector file {name}")),
     }
     .map_err(|e| format!("{name}: {e}"))?;
@@ -516,8 +523,9 @@ fn dm(v: &Value) -> R<usize> {
     Ok(n)
 }
 
-/// Writes every vector file's contents. The direct message transcript uses
-/// fresh random keys each time; the rest is deterministic.
+/// Writes the vector files' contents. The direct message transcript and the
+/// hand-offs use fresh random keys each time; the rest is deterministic.
+/// `state-v2.json` was made by the version 2 core and is not written here.
 pub fn generate() -> Vec<(&'static str, String)> {
     let pretty = |v: Value| serde_json::to_string_pretty(&v).expect("JSON") + "\n";
     vec![
@@ -531,6 +539,8 @@ pub fn generate() -> Vec<(&'static str, String)> {
         ("group-ids", pretty(gen_group_ids())),
         ("files", pretty(gen_files())),
         ("dm", pretty(gen_dm())),
+        ("passkey", pretty(gen_passkey())),
+        ("handoff", pretty(gen_handoff())),
     ]
 }
 
@@ -1192,4 +1202,532 @@ fn gen_dm() -> Value {
         &"a long message that needs parts. ".repeat(150),
     ));
     json!({"bob_state": bob_state, "steps": steps})
+}
+
+fn arr<const N: usize>(s: &str) -> R<[u8; N]> {
+    unhex(s)?
+        .try_into()
+        .map_err(|_| format!("expected {N} bytes"))
+}
+
+fn passkey(v: &Value) -> R<usize> {
+    check(str_field(v, "prf_input")? == crate::PRF_INPUT, || {
+        "PRF input differs".into()
+    })?;
+    let mut n = 0;
+    let wraps = v.get("wraps").ok_or("missing wraps")?;
+    for case in list(wraps, "valid")? {
+        let account = str_field(case, "account")?;
+        let identity = AccountIdentity::from_seed(&unhex32(str_field(case, "identity_seed")?)?);
+        let identity_key = unhex32(str_field(case, "identity_key")?)?;
+        check(identity.public_key() == identity_key, || {
+            "identity key differs".into()
+        })?;
+        let (credential_id, prf) = (
+            unhex(str_field(case, "credential_id")?)?,
+            unhex(str_field(case, "prf")?)?,
+        );
+        let wrap = unhex(str_field(case, "wrap")?)?;
+        let sealed = PasskeyWrap::seal_raw(
+            account,
+            identity_key,
+            &identity.seed(),
+            &credential_id,
+            &prf,
+            arr(str_field(case, "salt")?)?,
+            arr(str_field(case, "nonce")?)?,
+        )
+        .map_err(|e| e.to_string())?;
+        check(sealed.to_bytes() == wrap, || {
+            format!("wrap bytes differ for {account}")
+        })?;
+        let parsed = PasskeyWrap::from_bytes(&wrap).map_err(|e| e.to_string())?;
+        check(parsed.credential_id == credential_id, || {
+            "credential id differs".into()
+        })?;
+        let device =
+            Device::create_from_passkey(MemoryStorage::new(), account, &wrap, &prf, identity_key)
+                .map_err(|e| format!("create from passkey: {e}"))?;
+        check(
+            device.holds_identity() && device.identity_key() == Some(identity_key),
+            || "the device does not hold the identity".into(),
+        )?;
+        n += 1;
+    }
+    for case in list(wraps, "invalid")? {
+        let made = Device::create_from_passkey(
+            MemoryStorage::new(),
+            str_field(case, "account")?,
+            &unhex(str_field(case, "wrap")?)?,
+            &unhex(str_field(case, "prf")?)?,
+            unhex32(str_field(case, "identity_key")?)?,
+        );
+        check(made.is_err(), || {
+            format!("accepted: {}", str_field(case, "why").unwrap_or(""))
+        })?;
+        n += 1;
+    }
+    let records = v.get("records").ok_or("missing records")?;
+    for case in list(records, "valid")? {
+        let account = str_field(case, "account")?;
+        let identity = AccountIdentity::from_seed(&unhex32(str_field(case, "identity_seed")?)?);
+        let (counter, json) = (u64_field(case, "counter")?, str_field(case, "json")?);
+        let record = unhex(str_field(case, "record")?)?;
+        let sealed = AccountRecord::seal_with(
+            &identity,
+            account,
+            counter,
+            json,
+            arr(str_field(case, "nonce")?)?,
+        )
+        .map_err(|e| e.to_string())?;
+        check(sealed.to_bytes() == record, || "record bytes differ".into())?;
+        let opened =
+            open_record(&identity, account, counter, &record).map_err(|e| e.to_string())?;
+        check(opened == (counter, json.to_owned()), || {
+            "opened record differs".into()
+        })?;
+        n += 1;
+    }
+    for case in list(records, "invalid")? {
+        let identity = AccountIdentity::from_seed(&unhex32(str_field(case, "identity_seed")?)?);
+        let opened = open_record(
+            &identity,
+            str_field(case, "account")?,
+            u64_field(case, "highest")?,
+            &unhex(str_field(case, "record")?)?,
+        );
+        check(opened.is_err(), || {
+            format!("opened: {}", str_field(case, "why").unwrap_or(""))
+        })?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+fn handoff(v: &Value) -> R<usize> {
+    let seed = unhex32(str_field(v, "recipient_seed")?)?;
+    // A hand-off key opens one hand-off: a fresh copy for each.
+    let fresh = || HandoffKey::from_seed(&seed).map_err(|e| e.to_string());
+    let public = fresh()?.public_key();
+    check(hex(&public) == str_field(v, "public_key")?, || {
+        "public key differs".into()
+    })?;
+    let mut n = 0;
+    for case in list(v, "valid")? {
+        let (credential_id, prf) = (
+            unhex(str_field(case, "credential_id")?)?,
+            unhex(str_field(case, "prf")?)?,
+        );
+        let opened = fresh()?
+            .open(&unhex(str_field(case, "sealed")?)?)
+            .map_err(|e| e.to_string())?;
+        check(
+            opened.credential_id == credential_id && opened.prf().as_slice() == prf,
+            || "opened hand-off differs".into(),
+        )?;
+        // This build seals too, and the other key opens it.
+        let again =
+            crate::seal_handoff(&public, &credential_id, &prf).map_err(|e| e.to_string())?;
+        let reopened = fresh()?.open(&again).map_err(|e| e.to_string())?;
+        check(reopened == opened, || "resealed hand-off differs".into())?;
+        n += 1;
+    }
+    for case in list(v, "invalid")? {
+        check(
+            fresh()?.open(&unhex(str_field(case, "sealed")?)?).is_err(),
+            || format!("opened: {}", str_field(case, "why").unwrap_or("")),
+        )?;
+        n += 1;
+    }
+    let ident = v.get("identity").ok_or("missing identity")?;
+    let identity = AccountIdentity::from_seed(&unhex32(str_field(ident, "identity_seed")?)?);
+    let device = DeviceKey::from_seed(&unhex32(str_field(ident, "device_seed")?)?);
+    for case in list(ident, "valid")? {
+        let sealed = unhex(str_field(case, "sealed")?)?;
+        let opened =
+            open_identity(&device, &identity.public_key(), &sealed).map_err(|e| e.to_string())?;
+        check(opened.public_key() == identity.public_key(), || {
+            "opened identity differs".into()
+        })?;
+        let again = seal_identity(&identity, &device.public_key()).map_err(|e| e.to_string())?;
+        open_identity(&device, &identity.public_key(), &again).map_err(|e| e.to_string())?;
+        n += 1;
+    }
+    for case in list(ident, "invalid")? {
+        let opened = open_identity(
+            &device,
+            &unhex32(str_field(case, "identity_key")?)?,
+            &unhex(str_field(case, "sealed")?)?,
+        );
+        check(opened.is_err(), || {
+            format!("opened: {}", str_field(case, "why").unwrap_or(""))
+        })?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Opens two devices' state that the version 2 core saved (format 2), uses
+/// both groups, and adds a device with a passkey from the old first device.
+fn state_v2(v: &Value) -> R<usize> {
+    let open = |k: &str| -> R<Device<MemoryStorage>> {
+        Device::open(MemoryStorage::with_state(unhex(str_field(v, k)?)?)).map_err(|e| e.to_string())
+    };
+    let (mut alice, mut bob) = (open("alice_state")?, open("bob_state")?);
+    check(alice.holds_identity(), || "alice lost the identity".into())?;
+    let mut n = 0;
+    for k in ["dm", "group"] {
+        let g = GroupIdBytes::from_hex(str_field(v, k)?).map_err(|e| e.to_string())?;
+        let tags = alice
+            .encrypt(
+                &g,
+                &Payload::text("after the upgrade").map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| format!("{k}: {e}"))?;
+        let r = bob
+            .receive(&tags[0], "alice")
+            .map_err(|e| format!("{k}: {e}"))?;
+        check(
+            received_text(&r).as_deref() == Some("after the upgrade"),
+            || format!("{k}: {r:?}"),
+        )?;
+        n += 1;
+    }
+    let prf = [9u8; 32];
+    let wrap = alice
+        .seal_passkey_wrap(b"credential", &prf)
+        .map_err(|e| e.to_string())?;
+    let laptop = Device::create_from_passkey(
+        MemoryStorage::new(),
+        "alice",
+        &wrap,
+        &prf,
+        alice.identity_key().ok_or("no identity key")?,
+    )
+    .map_err(|e| e.to_string())?;
+    let list = alice
+        .sign_device_list(&[alice.device_id(), laptop.device_id()])
+        .map_err(|e| e.to_string())?;
+    let counter = DeviceList::from_bytes(&list)
+        .map_err(|e| e.to_string())?
+        .counter;
+    check(counter == 2, || {
+        format!("the device list counter {counter} did not carry over")
+    })?;
+    let record = alice.seal_account_record("{}").map_err(|e| e.to_string())?;
+    check(
+        AccountRecord::from_bytes(&record)
+            .map_err(|e| e.to_string())?
+            .counter
+            == 1,
+        || "first record counter".into(),
+    )?;
+    Ok(n + 1)
+}
+
+fn gen_passkey() -> Value {
+    let alice = AccountIdentity::from_seed(&[1; 32]);
+    let bob = AccountIdentity::from_seed(&[2; 32]);
+    let prf: [u8; 32] = core::array::from_fn(|i| 0x40 + i as u8);
+    let salt: [u8; 32] = core::array::from_fn(|i| 0x80 + i as u8);
+    let nonce: [u8; 12] = core::array::from_fn(|i| 0xc0 + i as u8);
+    let credential = b"\x01credential-id\xff".to_vec();
+    let long_credential: Vec<u8> = (0..1023u32).map(|i| (i % 251) as u8).collect();
+    let mut valid = Vec::new();
+    for (identity, account, credential_id) in [
+        (&alice, "alice", &credential),
+        (&bob, "bob", &long_credential),
+        (&alice, "ñandú", &vec![0x00]),
+    ] {
+        let wrap = PasskeyWrap::seal_raw(
+            account,
+            identity.public_key(),
+            &identity.seed(),
+            credential_id,
+            &prf,
+            salt,
+            nonce,
+        )
+        .expect("valid");
+        valid.push(json!({
+            "account": account,
+            "identity_seed": hex(identity.seed().as_ref()),
+            "identity_key": hex(&identity.public_key()),
+            "credential_id": hex(credential_id),
+            "prf": hex(&prf),
+            "salt": hex(&salt),
+            "nonce": hex(&nonce),
+            "wrap": hex(&wrap.to_bytes()),
+        }));
+    }
+    let good = PasskeyWrap::seal_raw(
+        "alice",
+        alice.public_key(),
+        &alice.seed(),
+        &credential,
+        &prf,
+        salt,
+        nonce,
+    )
+    .expect("valid")
+    .to_bytes();
+    let key = hex(&alice.public_key());
+    let flip = |i: usize| {
+        let mut b = good.clone();
+        b[i] ^= 1;
+        b
+    };
+    let wrap_case = |why: &str, account: &str, wrap: &[u8], prf: &[u8], identity_key: &str| json!({"why": why, "account": account, "wrap": hex(wrap), "prf": hex(prf), "identity_key": identity_key});
+    // Offsets: version 0, account 1..7, key 7..39, credential 39..56,
+    // salt 56..88, nonce 88..100, sealed seed and tag 100..148.
+    let mismatched = PasskeyWrap::seal_raw(
+        "alice",
+        bob.public_key(),
+        &alice.seed(),
+        &credential,
+        &prf,
+        salt,
+        nonce,
+    )
+    .expect("valid")
+    .to_bytes();
+    let mut empty_credential = good[..39].to_vec();
+    empty_credential.extend_from_slice(&[0, 0]);
+    empty_credential.extend_from_slice(&good[56..]);
+    let mut trailing = good.clone();
+    trailing.push(0);
+    let mut other_prf = prf;
+    other_prf[31] ^= 1;
+    let wrap_invalid = vec![
+        wrap_case("another PRF output", "alice", &good, &other_prf, &key),
+        wrap_case("a PRF output of 31 bytes", "alice", &good, &prf[..31], &key),
+        wrap_case("account changed", "alicd", &flip(6), &prf, &key),
+        wrap_case("credential id changed", "alice", &flip(45), &prf, &key),
+        wrap_case("salt changed", "alice", &flip(60), &prf, &key),
+        wrap_case("nonce changed", "alice", &flip(90), &prf, &key),
+        wrap_case("sealed seed changed", "alice", &flip(110), &prf, &key),
+        wrap_case("tag changed", "alice", &flip(good.len() - 1), &prf, &key),
+        wrap_case(
+            "tag cut short",
+            "alice",
+            &good[..good.len() - 1],
+            &prf,
+            &key,
+        ),
+        wrap_case("trailing bytes", "alice", &trailing, &prf, &key),
+        wrap_case(
+            "unknown version",
+            "alice",
+            &{
+                let mut b = good.clone();
+                b[0] = 2;
+                b
+            },
+            &prf,
+            &key,
+        ),
+        wrap_case(
+            "empty credential id",
+            "alice",
+            &empty_credential,
+            &prf,
+            &key,
+        ),
+        wrap_case(
+            "the seed does not match the key it names",
+            "alice",
+            &mismatched,
+            &prf,
+            &hex(&bob.public_key()),
+        ),
+        wrap_case("the wrap of another account", "bob", &good, &prf, &key),
+        wrap_case(
+            "an identity from before a fresh start",
+            "alice",
+            &good,
+            &prf,
+            &hex(&bob.public_key()),
+        ),
+    ];
+
+    let json1 = r#"{"verified":[{"account":"bob","identityKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}],"conversations":[],"devices":[{"deviceId":"00112233445566778899aabbccddeeff","added":"passkey","passkey":"YubiKey","at":1795841882000}]}"#;
+    let mut record_valid = Vec::new();
+    for (counter, json) in [(1u64, json1), (crate::MAX_RECORD_COUNTER, "{}")] {
+        let record =
+            AccountRecord::seal_with(&alice, "alice", counter, json, nonce).expect("valid");
+        record_valid.push(json!({
+            "account": "alice",
+            "identity_seed": hex(alice.seed().as_ref()),
+            "counter": counter,
+            "nonce": hex(&nonce),
+            "json": json,
+            "record": hex(&record.to_bytes()),
+        }));
+    }
+    let record = AccountRecord::seal_with(&alice, "alice", 5, json1, nonce)
+        .expect("valid")
+        .to_bytes();
+    let seed = hex(alice.seed().as_ref());
+    let flip_record = |i: usize| {
+        let mut b = record.clone();
+        b[i] ^= 1;
+        b
+    };
+    let record_case = |why: &str,
+                       account: &str,
+                       identity_seed: &str,
+                       highest: u64,
+                       record: &[u8]| {
+        json!({"why": why, "account": account, "identity_seed": identity_seed, "highest": highest, "record": hex(record)})
+    };
+    let not_object = AccountRecord::seal_raw(&alice, "alice", 5, b"[]", nonce)
+        .expect("valid")
+        .to_bytes();
+    let not_utf8 = AccountRecord::seal_raw(&alice, "alice", 5, b"{\"a\":\"\xff\"}", nonce)
+        .expect("valid")
+        .to_bytes();
+    let mut over = record.clone();
+    over[39..47].copy_from_slice(&(crate::MAX_RECORD_COUNTER + 1).to_be_bytes());
+    let mut record_trailing = record.clone();
+    record_trailing.push(0);
+    // Offsets: version 0, account 1..7, key 7..39, counter 39..47, nonce
+    // 47..59, length 59..62, sealed JSON and tag from 62.
+    let record_invalid = vec![
+        record_case("counter changed", "alice", &seed, 0, &flip_record(46)),
+        record_case("account changed", "alicd", &seed, 0, &flip_record(6)),
+        record_case("nonce changed", "alice", &seed, 0, &flip_record(50)),
+        record_case("sealed JSON changed", "alice", &seed, 0, &flip_record(70)),
+        record_case(
+            "tag changed",
+            "alice",
+            &seed,
+            0,
+            &flip_record(record.len() - 1),
+        ),
+        record_case("below the highest counter seen", "alice", &seed, 6, &record),
+        record_case("the record of another account", "bob", &seed, 0, &record),
+        record_case(
+            "another identity key",
+            "alice",
+            &hex(bob.seed().as_ref()),
+            0,
+            &record,
+        ),
+        record_case("trailing bytes", "alice", &seed, 0, &record_trailing),
+        record_case("truncated", "alice", &seed, 0, &record[..record.len() - 1]),
+        record_case("not a JSON object", "alice", &seed, 0, &not_object),
+        record_case("not UTF-8", "alice", &seed, 0, &not_utf8),
+        record_case("counter above 2^53 - 1", "alice", &seed, 0, &over),
+    ];
+    json!({
+        "prf_input": crate::PRF_INPUT,
+        "wraps": {"valid": valid, "invalid": wrap_invalid},
+        "records": {"valid": record_valid, "invalid": record_invalid},
+    })
+}
+
+fn gen_handoff() -> Value {
+    let seed: [u8; 32] = core::array::from_fn(|i| 0x10 + i as u8);
+    let key = HandoffKey::from_seed(&seed).expect("key");
+    let prf: [u8; 32] = core::array::from_fn(|i| 0x40 + i as u8);
+    let long_credential: Vec<u8> = (0..1023u32).map(|i| (i % 251) as u8).collect();
+    let mut valid = Vec::new();
+    for credential_id in [&b"\x01credential-id\xff"[..], &long_credential] {
+        let sealed = crate::seal_handoff(&key.public_key(), credential_id, &prf).expect("seal");
+        valid.push(json!({
+            "credential_id": hex(credential_id),
+            "prf": hex(&prf),
+            "sealed": hex(&sealed),
+        }));
+    }
+    let good = crate::seal_handoff(&key.public_key(), b"credential", &prf).expect("seal");
+    let flip = |i: usize| {
+        let mut b = good.clone();
+        b[i] ^= 1;
+        b
+    };
+    let other = HandoffKey::from_seed(&[0xee; 32]).expect("key");
+    let elsewhere = crate::seal_handoff(&other.public_key(), b"credential", &prf).expect("seal");
+    let mut trailing = good.clone();
+    trailing.push(0);
+    let mut version = good.clone();
+    version[0] = 2;
+    let case = |why: &str, sealed: &[u8]| json!({"why": why, "sealed": hex(sealed)});
+    // Offsets: version 0, KEM output 1..33, length 33..35, ciphertext from 35.
+    let invalid = vec![
+        case("KEM output changed", &flip(5)),
+        case("ciphertext changed", &flip(40)),
+        case("tag changed", &flip(good.len() - 1)),
+        case("truncated", &good[..good.len() - 1]),
+        case("trailing bytes", &trailing),
+        case("unknown version", &version),
+        case("sealed to another key", &elsewhere),
+        case(
+            "empty credential id",
+            &crate::passkey::seal_handoff_raw(&key.public_key(), &{
+                let mut c = prf.to_vec();
+                c.extend_from_slice(&[0, 0]);
+                c
+            })
+            .expect("seal"),
+        ),
+        case(
+            "credential id of 1024 bytes",
+            &crate::passkey::seal_handoff_raw(&key.public_key(), &{
+                let mut c = prf.to_vec();
+                c.extend_from_slice(&1024u16.to_be_bytes());
+                c.extend(core::iter::repeat_n(7u8, 1024));
+                c
+            })
+            .expect("seal"),
+        ),
+    ];
+    let identity = AccountIdentity::from_seed(&[1; 32]);
+    let device_seed: [u8; 32] = core::array::from_fn(|i| 0x60 + i as u8);
+    let device = DeviceKey::from_seed(&device_seed);
+    let handover = seal_identity(&identity, &device.public_key()).expect("seal");
+    let other_device = DeviceKey::from_seed(&[0xdd; 32]);
+    let elsewhere = seal_identity(&identity, &other_device.public_key()).expect("seal");
+    let bent = |i: usize| {
+        let mut b = handover.clone();
+        b[i] ^= 1;
+        b
+    };
+    let ident_case = |why: &str, sealed: &[u8], identity_key: [u8; 32]| json!({"why": why, "sealed": hex(sealed), "identity_key": hex(&identity_key)});
+    let right = identity.public_key();
+    let wrong = AccountIdentity::from_seed(&[2; 32]).public_key();
+    // Offsets: version 0, KEM output 1..33, sealed seed and tag 33..81.
+    let identity_invalid = vec![
+        ident_case("KEM output changed", &bent(5), right),
+        ident_case("sealed seed changed", &bent(40), right),
+        ident_case("tag changed", &bent(80), right),
+        ident_case("truncated", &handover[..80], right),
+        ident_case("sealed to another device", &elsewhere, right),
+        ident_case("another identity key expected", &handover, wrong),
+        ident_case("trailing bytes", &[&handover[..], &[0]].concat(), right),
+        ident_case(
+            "unknown version",
+            &[&[2u8][..], &handover[1..]].concat(),
+            right,
+        ),
+        ident_case(
+            "the seed is not of the identity key it names",
+            &crate::passkey::seal_identity_raw(&[2; 32], &right, &device.public_key())
+                .expect("seal"),
+            right,
+        ),
+    ];
+    json!({
+        "recipient_seed": hex(&seed),
+        "public_key": hex(&key.public_key()),
+        "valid": valid,
+        "invalid": invalid,
+        "identity": {
+            "identity_seed": hex(identity.seed().as_ref()),
+            "device_seed": hex(&device_seed),
+            "valid": [{"sealed": hex(&handover)}],
+            "invalid": identity_invalid,
+        },
+    })
 }

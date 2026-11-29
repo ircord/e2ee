@@ -17,7 +17,9 @@ this file adds only what is particular to this repository.
   in the same change. Regenerate deterministic vectors with
   `cargo run -p ircord-e2ee --example generate-vectors --features test-vectors`;
   pass `test-vectors <name>...` to regenerate only some, because `dm.json`
-  gets fresh keys each run.
+  and `handoff.json` get fresh keys each run. `state-v2.json` holds state
+  saved by an older core and is never regenerated; a new state format
+  keeps opening it.
 - Never add the `wasm32-unknown-unknown` target or wasm-bindgen to a shared
   host toolchain. `tools/wasm.sh` runs in the container from
   `tools/wasm.Dockerfile` when the toolchain is missing. The

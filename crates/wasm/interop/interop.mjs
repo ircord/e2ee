@@ -125,5 +125,41 @@ ok(joined2.groupId === started2.group && joined2.peer === "bob", "wasm joined th
 const t = await native("encrypt", { group: started2.group, text: "second conversation" });
 ok(JSON.parse(alice.receive(t[0], "bob").payload).text === "second conversation", "second DM works");
 
+// 7. Passkeys. A page in one build seals the prompt's result to the other
+// build's one-time key, and that build adds a device from a wrap the first
+// build made.
+const prf = new Uint8Array(32).fill(7);
+const cred = new TextEncoder().encode("credential-1");
+const appKey = await native("handoff_key");
+const aliceWrap = alice.sealPasskeyWrap(cred, prf);
+ok(wasm.parsePasskeyWrap(aliceWrap).account === "alice", "wasm reads its own wrap");
+const handedOff = wasm.sealHandoff(unhex(appKey), cred, prf);
+const added = await native("add_from_handoff", {
+  account: "alice", sealed: hex(handedOff), wrap: hex(aliceWrap), identity_key: hex(alice.identityKey),
+});
+ok(added.holdsIdentity && added.identityKey === hex(alice.identityKey), "native added a device from the wasm wrap");
+ok(added.credential === hex(cred), "native opened the wasm hand-off");
+
+const key = new wasm.E2eeHandoffKey();
+const sealedBack = unhex(await native("seal_handoff", {
+  public_key: hex(key.publicKey), credential: hex(cred), prf: hex(prf),
+}));
+const back = key.open(sealedBack);
+ok(hex(back.credentialId) === hex(cred), "wasm opened the native hand-off");
+ok(back.prf === undefined, "the hand-off's output stays inside the core");
+assert.throws(() => key.open(sealedBack));
+checks++;
+const bobKey = unhex(await native("identity_key"));
+const bobWrap = unhex(await native("passkey_wrap", { credential: hex(cred), prf: hex(prf) }));
+const bobLaptop = wasm.E2eeDevice.createFromHandoff(memoryStore(), "bob", bobWrap, back, bobKey);
+ok(bobLaptop.holdsIdentity && hex(bobLaptop.identityKey) === hex(bobKey), "wasm added a device from the native wrap");
+const record = bobLaptop.openAccountRecord(unhex(await native("account_record", { json: '{"verified":[]}' })));
+ok(record.counter === 1 && record.json === '{"verified":[]}', "wasm opened the native account record");
+assert.throws(
+  () => wasm.E2eeDevice.createFromPasskey(memoryStore(), "bob", bobWrap, new Uint8Array(32), bobKey),
+  (e) => e.code === "passkey",
+);
+checks++;
+
 child.stdin.end();
 console.log(`interop: ${checks} checks passed between wasm and native`);

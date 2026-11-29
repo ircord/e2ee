@@ -22,7 +22,10 @@ const ALL: &[(&str, &str)] = vectors![
     "handshake",
     "group-ids",
     "files",
-    "dm"
+    "dm",
+    "passkey",
+    "handoff",
+    "state-v2"
 ];
 
 #[wasm_bindgen_test]
