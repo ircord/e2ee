@@ -1353,6 +1353,48 @@ fn handoff(v: &Value) -> R<usize> {
         )?;
         n += 1;
     }
+    let auth = v.get("authenticated").ok_or("missing authenticated")?;
+    let secret = unhex(str_field(auth, "secret")?)?;
+    for case in list(auth, "valid")? {
+        let (credential_id, prf) = (
+            unhex(str_field(case, "credential_id")?)?,
+            unhex(str_field(case, "prf")?)?,
+        );
+        let sealed = unhex(str_field(case, "sealed")?)?;
+        let opened = fresh()?
+            .open_with_secret(&sealed, &secret, &credential_id)
+            .map_err(|e| e.to_string())?;
+        check(
+            opened.credential_id == credential_id && opened.prf().as_slice() == prf,
+            || "opened authenticated hand-off differs".into(),
+        )?;
+        // It opens a wrap like any hand-off.
+        let plain = fresh()?.open(&sealed).map_err(|e| e.to_string())?;
+        check(plain.prf().as_slice() == prf, || {
+            "authenticated hand-off opens differently".into()
+        })?;
+        let again = crate::seal_handoff_with_secret(&public, &credential_id, &prf, &secret)
+            .map_err(|e| e.to_string())?;
+        let reopened = fresh()?
+            .open_with_secret(&again, &secret, &credential_id)
+            .map_err(|e| e.to_string())?;
+        check(
+            reopened.credential_id == credential_id && reopened.prf().as_slice() == prf,
+            || "resealed authenticated hand-off differs".into(),
+        )?;
+        n += 1;
+    }
+    for case in list(auth, "invalid")? {
+        let opened = fresh()?.open_with_secret(
+            &unhex(str_field(case, "sealed")?)?,
+            &unhex(str_field(case, "secret")?)?,
+            &unhex(str_field(case, "credential_id")?)?,
+        );
+        check(opened.is_err(), || {
+            format!("opened: {}", str_field(case, "why").unwrap_or(""))
+        })?;
+        n += 1;
+    }
     let ident = v.get("identity").ok_or("missing identity")?;
     let identity = AccountIdentity::from_seed(&unhex32(str_field(ident, "identity_seed")?)?);
     let device = DeviceKey::from_seed(&unhex32(str_field(ident, "device_seed")?)?);
@@ -1744,7 +1786,44 @@ fn gen_handoff() -> Value {
     let mut trailing = good.clone();
     trailing.push(0);
     let mut version = good.clone();
-    version[0] = 2;
+    version[0] = 3;
+    let mut relabelled = good.clone();
+    relabelled[0] = crate::AUTHENTICATED_HANDOFF_VERSION;
+    let secret: [u8; 32] = core::array::from_fn(|i| 0x80 + i as u8);
+    let authenticated =
+        crate::seal_handoff_with_secret(&key.public_key(), b"credential", &prf, &secret)
+            .expect("seal");
+    let mut downgraded = authenticated.clone();
+    downgraded[0] = crate::PASSKEY_VERSION;
+    // Version 2 content: PRF output, credential ID, secret.
+    let content = |tail: &[u8]| {
+        let mut c = prf.to_vec();
+        c.extend_from_slice(&10u16.to_be_bytes());
+        c.extend_from_slice(b"credential");
+        c.extend_from_slice(tail);
+        c
+    };
+    let seal_v2 = |plain: &[u8]| {
+        crate::passkey::seal_handoff_raw(
+            crate::AUTHENTICATED_HANDOFF_VERSION,
+            &key.public_key(),
+            plain,
+        )
+        .expect("seal")
+    };
+    let no_secret = seal_v2(&content(&[]));
+    // Content of the right shape for the other version, sealed under one
+    // version and relabelled as the other: only the associated data tells.
+    let mut v2_shape_as_v1 = crate::passkey::seal_handoff_raw(
+        crate::PASSKEY_VERSION,
+        &key.public_key(),
+        &content(&secret),
+    )
+    .expect("seal");
+    v2_shape_as_v1[0] = crate::AUTHENTICATED_HANDOFF_VERSION;
+    let mut v1_shape_as_v2 = seal_v2(&content(&[]));
+    v1_shape_as_v2[0] = crate::PASSKEY_VERSION;
+    let after_secret = seal_v2(&content(&[&secret[..], &[0]].concat()));
     let case = |why: &str, sealed: &[u8]| json!({"why": why, "sealed": hex(sealed)});
     // Offsets: version 0, KEM output 1..33, length 33..35, ciphertext from 35.
     let invalid = vec![
@@ -1754,10 +1833,21 @@ fn gen_handoff() -> Value {
         case("truncated", &good[..good.len() - 1]),
         case("trailing bytes", &trailing),
         case("unknown version", &version),
+        case("version 1 relabelled as 2", &relabelled),
+        case("version 2 relabelled as 1", &downgraded),
+        case(
+            "version 1 content sealed as version 2, relabelled as 1",
+            &v1_shape_as_v2,
+        ),
+        case("version 2 content without its secret", &no_secret),
+        case(
+            "version 2 content with bytes after its secret",
+            &after_secret,
+        ),
         case("sealed to another key", &elsewhere),
         case(
             "empty credential id",
-            &crate::passkey::seal_handoff_raw(&key.public_key(), &{
+            &crate::passkey::seal_handoff_raw(crate::PASSKEY_VERSION, &key.public_key(), &{
                 let mut c = prf.to_vec();
                 c.extend_from_slice(&[0, 0]);
                 c
@@ -1766,7 +1856,7 @@ fn gen_handoff() -> Value {
         ),
         case(
             "credential id of 1024 bytes",
-            &crate::passkey::seal_handoff_raw(&key.public_key(), &{
+            &crate::passkey::seal_handoff_raw(crate::PASSKEY_VERSION, &key.public_key(), &{
                 let mut c = prf.to_vec();
                 c.extend_from_slice(&1024u16.to_be_bytes());
                 c.extend(core::iter::repeat_n(7u8, 1024));
@@ -1810,11 +1900,86 @@ fn gen_handoff() -> Value {
             right,
         ),
     ];
+    let mut authenticated_valid = Vec::new();
+    for credential_id in [&b"\x01credential-id\xff"[..], &long_credential] {
+        let sealed =
+            crate::seal_handoff_with_secret(&key.public_key(), credential_id, &prf, &secret)
+                .expect("seal");
+        authenticated_valid.push(json!({
+            "credential_id": hex(credential_id),
+            "prf": hex(&prf),
+            "sealed": hex(&sealed),
+        }));
+    }
+    let mut other_secret = secret;
+    other_secret[31] ^= 1;
+    let bend = |i: usize| {
+        let mut b = authenticated.clone();
+        b[i] ^= 1;
+        b
+    };
+    let elsewhere =
+        crate::seal_handoff_with_secret(&other.public_key(), b"credential", &prf, &secret)
+            .expect("seal");
+    let expected = b"credential";
+    let with = |why: &str, sealed: &[u8], secret: &[u8], credential_id: &[u8]| {
+        json!({"why": why, "sealed": hex(sealed), "secret": hex(secret),
+               "credential_id": hex(credential_id)})
+    };
+    // Offsets as above; the secret is the last 32 bytes of the content.
+    let authenticated_invalid = vec![
+        with("another secret", &authenticated, &other_secret, expected),
+        with(
+            "a secret of 31 bytes",
+            &authenticated,
+            &secret[..31],
+            expected,
+        ),
+        with(
+            "another passkey than the one turned on",
+            &authenticated,
+            &secret,
+            b"credentiaL",
+        ),
+        with(
+            "a version 1 hand-off, without a secret",
+            &good,
+            &secret,
+            expected,
+        ),
+        with("version 1 relabelled as 2", &relabelled, &secret, expected),
+        with(
+            "version 2 content sealed as version 1, relabelled as 2",
+            &v2_shape_as_v1,
+            &secret,
+            expected,
+        ),
+        with(
+            "version 2 content without its secret",
+            &no_secret,
+            &secret,
+            expected,
+        ),
+        with("bytes after the secret", &after_secret, &secret, expected),
+        with("ciphertext changed", &bend(40), &secret, expected),
+        with(
+            "tag changed",
+            &bend(authenticated.len() - 1),
+            &secret,
+            expected,
+        ),
+        with("sealed to another key", &elsewhere, &secret, expected),
+    ];
     json!({
         "recipient_seed": hex(&seed),
         "public_key": hex(&key.public_key()),
         "valid": valid,
         "invalid": invalid,
+        "authenticated": {
+            "secret": hex(&secret),
+            "valid": authenticated_valid,
+            "invalid": authenticated_invalid,
+        },
         "identity": {
             "identity_seed": hex(identity.seed().as_ref()),
             "device_seed": hex(&device_seed),

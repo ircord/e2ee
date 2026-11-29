@@ -12,16 +12,18 @@
 //! `process_commit {commit}`, `security_code {peer}`, `identity_key`,
 //! `device` (`{account, deviceId}` of this device);
 //! for passkeys `passkey_wrap {credential, prf}`, `account_record {json}`,
-//! `seal_handoff {public_key, credential, prf}`, `handoff_key` (a one-time
-//! key this peer keeps) and `add_from_handoff {account, sealed, wrap,
-//! identity_key}`, which adds a throwaway device from a wrap.
+//! `seal_handoff {public_key, credential, prf, secret?}`, `handoff_key` (a
+//! one-time key this peer keeps), `add_from_handoff {account, sealed, wrap,
+//! identity_key}`, which adds a throwaway device from a wrap, and
+//! `wrap_from_handoff {sealed, secret, credential}`, which seals this
+//! device's wrap from a hand-off with a secret.
 //! Replies are `{"ok": ...}` or `{"error": ..., "code": ...}`.
 
 use std::io::{BufRead as _, Write as _};
 
 use ircord_e2ee_native::{
     AccountAnswer, Body, Device, Error, Fetched, GroupIdBytes, HandoffKey, ListState, ListStep,
-    MemoryStorage, Payload, Received, seal_handoff,
+    MemoryStorage, Payload, Received, seal_handoff, seal_handoff_with_secret,
 };
 use serde_json::{Value, json};
 
@@ -119,7 +121,11 @@ fn handle(
         }
         "seal_handoff" => {
             let public = key32(field(req, "public_key").map_err(bad)?).map_err(bad)?;
-            let sealed = seal_handoff(&public, &bytes("credential")?, &bytes("prf")?);
+            let (credential, prf) = (bytes("credential")?, bytes("prf")?);
+            let sealed = match req.get("secret") {
+                Some(_) => seal_handoff_with_secret(&public, &credential, &prf, &bytes("secret")?),
+                None => seal_handoff(&public, &credential, &prf),
+            };
             return Ok(json!(hex(&sealed.map_err(core)?)));
         }
         "add_from_handoff" => {
@@ -154,6 +160,17 @@ fn handle(
     };
     Ok(match op {
         "identity_key" => json!(hex(&d.identity_key().unwrap_or_default())),
+        "wrap_from_handoff" => {
+            let key = handoff
+                .take()
+                .ok_or(("no hand-off key yet".to_string(), "request"))?;
+            let unlock = key
+                .open_with_secret(&bytes("sealed")?, &bytes("secret")?, &bytes("credential")?)
+                .map_err(core)?;
+            json!(hex(&d
+                .seal_passkey_wrap_from_handoff(&unlock)
+                .map_err(core)?))
+        }
         "device" => json!({"account": d.account(), "deviceId": d.device_id().to_hex()}),
         "key_packages" => {
             let n = req.get("n").and_then(Value::as_u64).unwrap_or(1) as usize;

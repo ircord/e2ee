@@ -12,6 +12,9 @@
 //! The desktop apps reach a passkey only through a page in the system
 //! browser. The page seals the PRF output to a one-time key the app made
 //! ([`HandoffKey`], [`seal_handoff`]), so nothing on the way can read it.
+//! To turn a passkey on, the page also seals a secret the app got from the
+//! server for that hand-off ([`seal_handoff_with_secret`]), and only such a
+//! hand-off may seal a wrap ([`AuthenticatedUnlock`]).
 
 use aes_gcm::aead::{Aead, KeyInit, Payload as AeadPayload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -28,6 +31,13 @@ use crate::identity::{AccountIdentity, DeviceKey, account_from, validate_account
 
 /// Format version of passkey wraps, account records and hand-offs.
 pub const PASSKEY_VERSION: u8 = 1;
+
+/// Format version of a hand-off that carries a hand-off secret
+/// (`docs/wire.md` 12.5.1).
+pub const AUTHENTICATED_HANDOFF_VERSION: u8 = 2;
+
+/// Bytes of a hand-off secret.
+pub const HANDOFF_SECRET_LEN: usize = 32;
 
 /// The PRF extension's `first` input, as ASCII. The browser hashes it with
 /// its own prefix before it reaches the authenticator.
@@ -410,8 +420,8 @@ pub(crate) fn open_record(
 
 /// What a passkey prompt produced: the credential ID and its PRF output.
 ///
-/// The PRF output stays inside: a hand-off is not authenticated as to its
-/// sender, so its output may only open a wrap the server stores
+/// The PRF output stays inside: this hand-off is not authenticated as to
+/// its sender, so its output may only open a wrap the server stores
 /// (`Device::create_from_handoff`, `Device::unlock_with_handoff`), never
 /// seal a new one (`docs/wire.md` 12.5).
 #[derive(Clone, PartialEq, Eq)]
@@ -432,6 +442,40 @@ impl core::fmt::Debug for PasskeyUnlock {
             .field("credential_id", &hex(&self.credential_id))
             .finish_non_exhaustive()
     }
+}
+
+/// What a passkey prompt produced, from a hand-off that carried the
+/// hand-off secret the app expected, for the passkey it expected
+/// (`HandoffKey::open_with_secret`).
+///
+/// It may seal a wrap (`Device::seal_passkey_wrap_from_handoff`). The PRF
+/// output stays inside all the same: what the secret proves, and what it
+/// does not, is in `docs/wire.md` 12.5.1.
+pub struct AuthenticatedUnlock {
+    pub credential_id: Vec<u8>,
+    prf: Zeroizing<[u8; PRF_LEN]>,
+}
+
+impl AuthenticatedUnlock {
+    pub(crate) fn prf(&self) -> &[u8; PRF_LEN] {
+        &self.prf
+    }
+}
+
+impl core::fmt::Debug for AuthenticatedUnlock {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AuthenticatedUnlock")
+            .field("credential_id", &hex(&self.credential_id))
+            .finish_non_exhaustive()
+    }
+}
+
+/// A hand-off's content, opened: the credential ID, the PRF output, and
+/// the hand-off secret when its version carries one.
+struct HandoffContent {
+    credential_id: Vec<u8>,
+    prf: Zeroizing<[u8; PRF_LEN]>,
+    secret: Option<Zeroizing<[u8; HANDOFF_SECRET_LEN]>>,
 }
 
 /// A desktop app's one-time key for a passkey hand-off: an X25519 key pair
@@ -467,12 +511,57 @@ impl HandoffKey {
         self.public
     }
 
-    /// Opens what the page sealed to this key. Takes the key: an app opens
-    /// at most one hand-off per key pair (`docs/wire.md` 12.5).
+    /// Opens what the page sealed to this key, of either version, for
+    /// opening a wrap. Takes the key: an app opens at most one hand-off per
+    /// key pair (`docs/wire.md` 12.5).
     pub fn open(self, sealed: &[u8]) -> Result<PasskeyUnlock> {
+        let content = self.open_content(sealed)?;
+        Ok(PasskeyUnlock {
+            credential_id: content.credential_id,
+            prf: content.prf,
+        })
+    }
+
+    /// Opens a hand-off that must carry `secret`, the hand-off secret the
+    /// app got from its server for this hand-off, and be of
+    /// `credential_id`, the passkey the person chose to turn on, for
+    /// sealing a wrap. A hand-off without a secret, with another one, or of
+    /// another passkey is refused. Takes the key, as `open` does.
+    pub fn open_with_secret(
+        self,
+        sealed: &[u8],
+        secret: &[u8],
+        credential_id: &[u8],
+    ) -> Result<AuthenticatedUnlock> {
+        use subtle::ConstantTimeEq as _;
+        let expected: &[u8; HANDOFF_SECRET_LEN] = secret
+            .try_into()
+            .map_err(|_| malformed("hand-off secret", "must be 32 bytes"))?;
+        let content = self.open_content(sealed)?;
+        let Some(carried) = content.secret else {
+            return Err(Error::Passkey("the hand-off carries no hand-off secret"));
+        };
+        if !bool::from(carried.ct_eq(expected)) {
+            return Err(Error::Passkey(
+                "the hand-off carries another hand-off secret",
+            ));
+        }
+        if content.credential_id != credential_id {
+            return Err(Error::Passkey(
+                "the hand-off is of another passkey than the one turned on",
+            ));
+        }
+        Ok(AuthenticatedUnlock {
+            credential_id: content.credential_id,
+            prf: content.prf,
+        })
+    }
+
+    fn open_content(self, sealed: &[u8]) -> Result<HandoffContent> {
         const WHAT: &str = "passkey hand-off";
         let mut r = Reader::new(WHAT, sealed);
-        if r.u8()? != PASSKEY_VERSION {
+        let version = r.u8()?;
+        if version != PASSKEY_VERSION && version != AUTHENTICATED_HANDOFF_VERSION {
             return Err(malformed(WHAT, "unknown version"));
         }
         let enc: [u8; HANDOFF_KEY_LEN] = r.fixed()?;
@@ -489,27 +578,37 @@ impl HandoffKey {
                     &input,
                     &self.private,
                     HANDOFF_INFO,
-                    &handoff_aad(&self.public),
+                    &handoff_aad(version, &self.public),
                 )
                 .map_err(|_| Error::Passkey("the hand-off does not open with this key"))?,
         );
         let mut r = Reader::new(WHAT, &plain);
         let prf = Zeroizing::new(r.fixed::<PRF_LEN>()?);
         let credential_id = r.opaque16()?.to_vec();
+        let secret = if version == AUTHENTICATED_HANDOFF_VERSION {
+            Some(Zeroizing::new(r.fixed::<HANDOFF_SECRET_LEN>()?))
+        } else {
+            None
+        };
         r.finish()?;
         check_credential_id(&credential_id)?;
-        Ok(PasskeyUnlock { credential_id, prf })
+        Ok(HandoffContent {
+            credential_id,
+            prf,
+            secret,
+        })
     }
 }
 
-fn handoff_aad(public_key: &[u8; HANDOFF_KEY_LEN]) -> Vec<u8> {
-    let mut aad = vec![PASSKEY_VERSION];
+fn handoff_aad(version: u8, public_key: &[u8; HANDOFF_KEY_LEN]) -> Vec<u8> {
+    let mut aad = vec![version];
     aad.extend_from_slice(public_key);
     aad
 }
 
 /// Seals a passkey's credential ID and PRF output to a desktop app's
 /// one-time public key, for the callback address (`docs/wire.md` 12.5).
+/// The app may only open a wrap with it.
 pub fn seal_handoff(
     public_key: &[u8; HANDOFF_KEY_LEN],
     credential_id: &[u8],
@@ -519,12 +618,36 @@ pub fn seal_handoff(
     let prf = prf_bytes(prf)?;
     let mut w = Writer::new();
     w.fixed(prf).opaque16(credential_id);
-    seal_handoff_raw(public_key, &Zeroizing::new(w.finish()))
+    seal_handoff_raw(PASSKEY_VERSION, public_key, &Zeroizing::new(w.finish()))
 }
 
-/// Seals hand-off content without checking it, for the vectors' refused
-/// cases.
+/// Seals a passkey's credential ID and PRF output with the hand-off secret
+/// the page fetched for this hand-off over the person's session, so that
+/// the app may seal a wrap with it (`docs/wire.md` 12.5.1).
+pub fn seal_handoff_with_secret(
+    public_key: &[u8; HANDOFF_KEY_LEN],
+    credential_id: &[u8],
+    prf: &[u8],
+    secret: &[u8],
+) -> Result<Vec<u8>> {
+    check_credential_id(credential_id)?;
+    let prf = prf_bytes(prf)?;
+    let secret: &[u8; HANDOFF_SECRET_LEN] = secret
+        .try_into()
+        .map_err(|_| malformed("hand-off secret", "must be 32 bytes"))?;
+    let mut w = Writer::new();
+    w.fixed(prf).opaque16(credential_id).fixed(secret);
+    seal_handoff_raw(
+        AUTHENTICATED_HANDOFF_VERSION,
+        public_key,
+        &Zeroizing::new(w.finish()),
+    )
+}
+
+/// Seals hand-off content of `version` without checking it, for the
+/// vectors' refused cases.
 pub(crate) fn seal_handoff_raw(
+    version: u8,
     public_key: &[u8; HANDOFF_KEY_LEN],
     plain: &[u8],
 ) -> Result<Vec<u8>> {
@@ -533,7 +656,7 @@ pub(crate) fn seal_handoff_raw(
             HPKE,
             public_key,
             HANDOFF_INFO,
-            &handoff_aad(public_key),
+            &handoff_aad(version, public_key),
             plain,
         )
         .map_err(|_| malformed("hand-off key", "not an X25519 public key"))?;
@@ -542,7 +665,7 @@ pub(crate) fn seal_handoff_raw(
         return Err(malformed("passkey hand-off", "unexpected KEM output"));
     }
     let mut w = Writer::new();
-    w.u8(PASSKEY_VERSION)
+    w.u8(version)
         .fixed(enc)
         .opaque16(sealed.ciphertext.as_slice());
     Ok(w.finish())
@@ -688,7 +811,7 @@ mod tests {
             plain.extend_from_slice(&(len as u16).to_be_bytes());
             plain.extend(core::iter::repeat_n(7, len));
             let key = HandoffKey::from_seed(&[9; 32]).unwrap();
-            let sealed = seal_handoff_raw(&key.public_key(), &plain).unwrap();
+            let sealed = seal_handoff_raw(PASSKEY_VERSION, &key.public_key(), &plain).unwrap();
             assert!(key.open(&sealed).is_err(), "{len} bytes");
         }
     }
@@ -806,5 +929,73 @@ mod tests {
             HandoffKey::from_seed(&[3; 32]).unwrap().public_key(),
             HandoffKey::from_seed(&[3; 32]).unwrap().public_key()
         );
+    }
+
+    #[test]
+    fn a_handoff_with_a_secret_opens_only_with_that_secret() {
+        const SECRET: [u8; 32] = [8; 32];
+        let fresh = || HandoffKey::from_seed(&[9; 32]).unwrap();
+        let public = fresh().public_key();
+        let sealed = seal_handoff_with_secret(&public, b"cred", &PRF, &SECRET).unwrap();
+        assert_eq!(sealed[0], AUTHENTICATED_HANDOFF_VERSION);
+        let opened = fresh().open_with_secret(&sealed, &SECRET, b"cred").unwrap();
+        assert_eq!(opened.credential_id, b"cred");
+        assert_eq!(*opened.prf(), PRF);
+        // It can open a wrap like any hand-off.
+        assert_eq!(*fresh().open(&sealed).unwrap().prf(), PRF);
+        // Another secret, a secret of the wrong length, or none.
+        let mut other = SECRET;
+        other[31] ^= 1;
+        assert!(fresh().open_with_secret(&sealed, &other, b"cred").is_err());
+        assert!(
+            fresh()
+                .open_with_secret(&sealed, &SECRET[..31], b"cred")
+                .is_err()
+        );
+        let plain = seal_handoff(&public, b"cred", &PRF).unwrap();
+        assert!(fresh().open_with_secret(&plain, &SECRET, b"cred").is_err());
+        // Another passkey than the one turned on.
+        assert!(fresh().open_with_secret(&sealed, &SECRET, b"crex").is_err());
+        // The version is in the associated data: content of the right shape
+        // for the other version, sealed under one and relabelled as the
+        // other, does not open.
+        let content = |tail: &[u8]| {
+            let mut c = PRF.to_vec();
+            c.extend_from_slice(&4u16.to_be_bytes());
+            c.extend_from_slice(b"cred");
+            c.extend_from_slice(tail);
+            c
+        };
+        let mut relabelled = seal_handoff_raw(PASSKEY_VERSION, &public, &content(&SECRET)).unwrap();
+        relabelled[0] = AUTHENTICATED_HANDOFF_VERSION;
+        assert!(
+            fresh()
+                .open_with_secret(&relabelled, &SECRET, b"cred")
+                .is_err()
+        );
+        let mut downgraded =
+            seal_handoff_raw(AUTHENTICATED_HANDOFF_VERSION, &public, &content(&[])).unwrap();
+        downgraded[0] = PASSKEY_VERSION;
+        assert!(fresh().open(&downgraded).is_err());
+        // Version 2 content must end in the secret, and nothing after it.
+        let short =
+            seal_handoff_raw(AUTHENTICATED_HANDOFF_VERSION, &public, &content(&[])).unwrap();
+        assert!(fresh().open(&short).is_err());
+        let long = seal_handoff_raw(
+            AUTHENTICATED_HANDOFF_VERSION,
+            &public,
+            &content(&[&SECRET[..], &[0]].concat()),
+        )
+        .unwrap();
+        assert!(fresh().open_with_secret(&long, &SECRET, b"cred").is_err());
+        assert!(seal_handoff_with_secret(&public, b"cred", &PRF, &SECRET[..31]).is_err());
+        for i in 0..sealed.len() {
+            let mut bad = sealed.clone();
+            bad[i] ^= 1;
+            assert!(
+                fresh().open_with_secret(&bad, &SECRET, b"cred").is_err(),
+                "byte {i}"
+            );
+        }
     }
 }

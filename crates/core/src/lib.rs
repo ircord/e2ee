@@ -103,8 +103,9 @@ pub use identity::{
     DeviceKey, MAX_ACCOUNT_LEN, validate_account,
 };
 pub use passkey::{
-    AccountRecord, HandoffKey, MAX_CREDENTIAL_ID_LEN, MAX_RECORD_COUNTER, MAX_RECORD_LEN,
-    PASSKEY_VERSION, PRF_INPUT, PRF_LEN, PasskeyUnlock, PasskeyWrap, seal_handoff,
+    AUTHENTICATED_HANDOFF_VERSION, AccountRecord, AuthenticatedUnlock, HANDOFF_SECRET_LEN,
+    HandoffKey, MAX_CREDENTIAL_ID_LEN, MAX_RECORD_COUNTER, MAX_RECORD_LEN, PASSKEY_VERSION,
+    PRF_INPUT, PRF_LEN, PasskeyUnlock, PasskeyWrap, seal_handoff, seal_handoff_with_secret,
 };
 pub use payload::{
     Attachment, Body, ControlOp, Gif, Kind, MAX_PARTS, MAX_PAYLOAD_LEN, MessageId, PAYLOAD_VERSION,

@@ -451,6 +451,73 @@ fn a_handoff_carries_the_passkey_output_to_the_app() {
 }
 
 #[test]
+fn a_desktop_app_turns_a_passkey_on_from_a_handoff_with_its_secret() {
+    const SECRET: [u8; 32] = [0x77; 32];
+    let app = account("alice");
+    // The app makes a one-time key and gets a hand-off secret from its
+    // server for the passkey the person turns on; the page gets the secret
+    // with an assertion of that passkey and seals it with the prompt's
+    // result.
+    let key = HandoffKey::generate().unwrap();
+    let sealed = seal_handoff_with_secret(&key.public_key(), CREDENTIAL, &PRF, &SECRET).unwrap();
+    let unlock = key.open_with_secret(&sealed, &SECRET, CREDENTIAL).unwrap();
+    assert_eq!(unlock.credential_id, CREDENTIAL);
+    let wrap = app.seal_passkey_wrap_from_handoff(&unlock).unwrap();
+    assert_eq!(
+        PasskeyWrap::from_bytes(&wrap).unwrap().credential_id,
+        CREDENTIAL
+    );
+    // A new device opens the wrap with the passkey itself.
+    let laptop = Device::create_from_passkey(
+        MemoryStorage::new(),
+        "alice",
+        &wrap,
+        &PRF,
+        app.identity_key().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(laptop.identity_key(), app.identity_key());
+
+    // Only a device that holds the identity key seals a wrap.
+    let waiting = Device::create_device(MemoryStorage::new(), "alice").unwrap();
+    let key = HandoffKey::generate().unwrap();
+    let sealed = seal_handoff_with_secret(&key.public_key(), CREDENTIAL, &PRF, &SECRET).unwrap();
+    let unlock = key.open_with_secret(&sealed, &SECRET, CREDENTIAL).unwrap();
+    assert!(waiting.seal_passkey_wrap_from_handoff(&unlock).is_err());
+}
+
+#[test]
+fn a_forged_handoff_cannot_turn_a_passkey_on() {
+    const SECRET: [u8; 32] = [0x77; 32];
+    const FORGED: [u8; 32] = [0x66; 32];
+    // Anyone who reads the app's public key can seal to it, but without the
+    // hand-off secret the app expects the hand-off seals no wrap.
+    let key = HandoffKey::generate().unwrap();
+    let forged = seal_handoff(&key.public_key(), CREDENTIAL, &FORGED).unwrap();
+    assert!(matches!(
+        key.open_with_secret(&forged, &SECRET, CREDENTIAL),
+        Err(Error::Passkey(_))
+    ));
+    let key = HandoffKey::generate().unwrap();
+    let mut wrong = SECRET;
+    wrong[0] ^= 1;
+    let forged = seal_handoff_with_secret(&key.public_key(), CREDENTIAL, &FORGED, &wrong).unwrap();
+    assert!(matches!(
+        key.open_with_secret(&forged, &SECRET, CREDENTIAL),
+        Err(Error::Passkey(_))
+    ));
+    // The right secret, but a prompt of another passkey than the one the
+    // person turns on: refused, so that no wrap lands in the wrong slot.
+    let key = HandoffKey::generate().unwrap();
+    let other =
+        seal_handoff_with_secret(&key.public_key(), b"credential-2", &PRF, &SECRET).unwrap();
+    assert!(matches!(
+        key.open_with_secret(&other, &SECRET, CREDENTIAL),
+        Err(Error::Passkey(_))
+    ));
+}
+
+#[test]
 fn two_holders_signing_at_once_converge_on_one_device_list() {
     let mut dir = Directory::new();
     let mut alice = published(&mut dir, "alice");

@@ -11,7 +11,9 @@ passkey instead of a code (section 12). No byte layout of version 2
 changes; message envelopes stay `1.m` and `1.a`. Which devices a device
 adds, removes and signs into its own list is one algorithm, admission
 (7.4.5), which takes the server's answers as they arrived; it changes no
-byte layout either, and no rule for which commits a device accepts. It
+byte layout either, and no rule for which commits a device accepts. A
+desktop app can turn a passkey on from a hand-off that carries a secret
+from the server (12.5.1), a second hand-off version beside the first. It
 has not been reviewed; the design it implements was agreed in
 [ircord/issues#19](https://github.com/ircord/issues/issues/19).
 
@@ -46,8 +48,12 @@ An account that turns on a passkey for adding devices (section 12) also
 relies on the pages that prompt for that passkey. The prompt runs on a page
 the server serves, so a server that serves an altered page can take the
 passkey's secret during any prompt and, with the copy it stores, the
-identity key. Whoever holds the identity key can add devices that everyone
-accepts. Accounts that leave the passkey off are not affected.
+identity key. A desktop app that turns a passkey on takes the passkey's
+output from such a page, authenticated by a secret the server releases
+only for an assertion of that passkey (12.5.1): it trusts the server the
+same way, and anyone else needs the passkey itself, not only the account's
+password or session. Whoever holds the identity key can add devices that
+everyone accepts. Accounts that leave the passkey off are not affected.
 
 ## 2. Notation
 
@@ -889,9 +895,10 @@ requests (`groups.json`), handshake lines and objects (`handshake.json`),
 group ids as text (`group-ids.json`), encrypted files from fixed keys and
 nonces (`files.json`), passkey wraps and account records from fixed seeds,
 PRF outputs, salts and nonces, with the cases a device must refuse
-(`passkey.json`), passkey hand-offs to a fixed key and identity handovers
-to a fixed device key (`handoff.json`, sealed with fresh ephemeral keys
-each time it is generated),
+(`passkey.json`), passkey hand-offs to a fixed key, without and with a
+hand-off secret, and identity handovers to a fixed device key
+(`handoff.json`, sealed with fresh ephemeral keys each time it is
+generated),
 a DM transcript made natively by the version 1 core that the other build
 replays from the receiving device's saved state, which is also the check
 that a format 1 state opens, two devices' state saved by the version 2
@@ -1223,11 +1230,12 @@ the app holds:
    ID to that key and adds the result, in base64url, to the app's callback
    as `unlock`.
 3. The app opens it, and continues as in 12.3 with the wrap of that
-   credential ID, fetched over its own session.
+   credential ID, fetched over its own session. To turn the passkey on
+   instead, the hand-off must carry a hand-off secret (12.5.1).
 
 ```
 struct {
-    uint8    version = 1;
+    uint8    version;              // 1, or 2 with a hand-off secret
     opaque   enc[32];              // HPKE's encapsulated key
     opaque16 ciphertext;           // of HandoffContent, with the 16-byte tag
 } PasskeyHandoff;
@@ -1235,6 +1243,10 @@ struct {
 struct {
     opaque   prf[32];
     opaque16 credential_id;        // 1 to 1023 bytes
+    select (PasskeyHandoff.version) {
+        case 1: struct {};
+        case 2: opaque secret[32]; // the hand-off secret (12.5.1)
+    };
 } HandoffContent;
 ```
 
@@ -1242,9 +1254,11 @@ The seal is HPKE (RFC 9180) in base mode with KEM 0x0020 (DHKEM(X25519,
 HKDF-SHA256)), KDF 0x0001 (HKDF-SHA256) and AEAD 0x0003
 (ChaCha20-Poly1305), the primitives of the MLS cipher suite, with info
 `ircord-e2ee/3 passkey handoff` and as associated data the version byte
-followed by the app's public key. A parser MUST reject an unknown version,
-a credential ID of 0 or more than 1023 bytes, and trailing bytes, in both
-structures. The app forgets the key pair once the hand-off is done.
+followed by the app's public key, so a hand-off of one version does not
+open as the other. A parser MUST reject a version other than 1 and 2, a
+credential ID of 0 or more than 1023 bytes, and trailing bytes, in both
+structures. An app that opens a wrap takes either version and ignores the
+secret. The app forgets the key pair once the hand-off is done.
 
 The browser's history, other programs and the loopback port see only the
 public key and the sealed bytes. The page is still the server's code
@@ -1257,15 +1271,70 @@ history, can seal a hand-off of their own to it. Therefore:
 - The app accepts at most one hand-off for each key pair and forgets the
   key pair after it, or after a few minutes. The core's key pair opens
   once.
-- The core keeps a hand-off's output inside: it only opens a wrap.
-- The app uses the output of a hand-off only to open a wrap that the
-  server stores (12.3). A forged output then opens nothing.
-- The app MUST NOT seal a wrap (12.2) under the output of a hand-off: a
+- The core keeps a hand-off's output inside: it opens a wrap, and seals
+  one only from a hand-off that carried the secret the app expected, for
+  the passkey it expected.
+- The app uses the output of any other hand-off only to open a wrap that
+  the server stores (12.3). A forged output then opens nothing.
+- The app MUST NOT seal a wrap (12.2) under the output of a hand-off
+  unless it carries the hand-off secret the app got for it (12.5.1): a
   forged output would seal the identity key under a secret its sender
-  knows. In this version a passkey is turned on where it is prompted
-  directly, such as in the web client.
+  knows.
 - The page sends the result only to the loopback callback the address
   names.
+
+#### 12.5.1 Turning a passkey on from a desktop app
+
+To seal a wrap, the app must know that the result came from a prompt of
+the passkey being turned on, made by the person, and not from whoever read
+the public key. The server, which serves that page anyway, releases a
+secret only for a signed proof of that prompt:
+
+1. Over its own session, the app asks the server for a hand-off for the
+   passkey the person chose to turn on. The server makes an id and a
+   random 32-byte secret, keeps them with that passkey's credential ID for
+   a few minutes, and returns the id and the secret. The app adds the id,
+   never the secret, to the page address.
+2. The page, signed in to the account, gets a WebAuthn challenge for that
+   id from the server and makes one prompt with it: `allowCredentials`
+   names only the passkey of the hand-off, user verification is required,
+   and the PRF extension is asked for as in 12.1. It removes the PRF
+   result from the assertion (12.1) and sends the assertion for the id.
+   The server returns the secret only for a valid assertion of the
+   hand-off's credential, under that challenge, by a session of the same
+   account, only once, and then forgets the secret. No address carries
+   the secret.
+3. The page seals the prompt's output, the credential ID and the secret to
+   the app's key, as version 2.
+4. The app opens the hand-off with the secret it got in step 1 and the
+   credential ID of the passkey the person chose. The core compares the
+   secrets in constant time and refuses a hand-off without a secret, with
+   another one, or of another credential ID. The app then seals the wrap
+   of that credential ID (12.2), uploads it, and then the account record
+   (12.4), as the web client does.
+
+The server's routes for steps 1 and 2 are not part of this specification.
+The core needs only a secret that the page can have from nowhere but the
+server, and that the server releases only as step 2 says.
+
+What the secret proves: the hand-off was sealed by someone who, within the
+hand-off's few minutes and before anyone else, signed the server's
+challenge for this hand-off with the passkey being turned on, with user
+verification, on the server's origin, signed in to the account. Someone
+who learns the app's public key and the hand-off id, from a process list
+or the browser's history, cannot seal a hand-off the app accepts without
+that passkey, even with a session of the account.
+
+What it does not prove:
+
+- That the output is the one that prompt produced. Nothing signs the PRF
+  output, so whoever made the assertion could seal another output. That is
+  the person, or a page or program that controls their browser during the
+  prompt, which could also take the output itself.
+- Anything about the server. The server makes the secret, verifies the
+  assertion and serves the page, so it can seal a hand-off of its choosing
+  to the app. That gives it no more than an altered page does, which can
+  take the output of any prompt (section 1).
 
 ### 12.6 What a server can do
 
@@ -1281,6 +1350,9 @@ history, can seal a hand-off of their own to it. Therefore:
   differ until one of them writes the next.
 - Serve a wrap of an older identity: refused (12.3).
 - Read a wrap, the record, or the PRF output, or add a device: no, unless
-  it serves altered pages (section 1).
+  it serves altered pages (section 1), or, when a desktop app turns a
+  passkey on, seals a hand-off of its own with the secret it made
+  (12.5.1), which is the same power. Someone with a session of the
+  account but not the passkey cannot get that secret.
 
 [RFC 9420]: https://datatracker.ietf.org/doc/html/rfc9420

@@ -571,6 +571,20 @@ impl E2eeDevice {
             .map_err(to_js)
     }
 
+    /// Seals the identity key under the output of a passkey prompt that a
+    /// page handed to this app with the hand-off secret it expected
+    /// (`E2eeHandoffKey.openWithSecret`), as the wrap of its passkey. Needs
+    /// the identity key. Changes nothing.
+    #[wasm_bindgen(js_name = sealPasskeyWrapFromHandoff)]
+    pub fn seal_passkey_wrap_from_handoff(
+        &self,
+        unlock: &E2eeAuthenticatedUnlock,
+    ) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .seal_passkey_wrap_from_handoff(&unlock.inner)
+            .map_err(to_js)
+    }
+
     /// Seals the account record's JSON text, with the next counter. Changes
     /// nothing: open the record the server keeps once it accepted this one.
     #[wasm_bindgen(js_name = sealAccountRecord)]
@@ -1222,6 +1236,20 @@ pub fn seal_handoff(
     ircord_e2ee::seal_handoff(&public_key, credential_id, prf).map_err(to_js)
 }
 
+/// Seals a passkey's credential ID and PRF output with the 32-byte hand-off
+/// secret this page fetched for the hand-off over the person's session, so
+/// that the app may turn the passkey on (`docs/wire.md` 12.5.1).
+#[wasm_bindgen(js_name = sealHandoffWithSecret)]
+pub fn seal_handoff_with_secret(
+    public_key: &[u8],
+    credential_id: &[u8],
+    prf: &[u8],
+    secret: &[u8],
+) -> Result<Vec<u8>, JsValue> {
+    let public_key = key32("hand-off key", public_key)?;
+    ircord_e2ee::seal_handoff_with_secret(&public_key, credential_id, prf, secret).map_err(to_js)
+}
+
 /// A desktop app's one-time key for a passkey hand-off. Kept in memory for
 /// one sign-in or unlock; never saved.
 #[wasm_bindgen]
@@ -1246,12 +1274,47 @@ impl E2eeHandoffKey {
     /// Opens what the page sealed. Frees the key: an app opens one
     /// hand-off per key pair. The passkey's output stays inside the result,
     /// which only `E2eeDevice.createFromHandoff` and `unlockWithHandoff`
-    /// take: a hand-off may open a wrap, never seal one.
+    /// take: this result may open a wrap, never seal one. To turn a passkey
+    /// on, use `openWithSecret`.
     pub fn open(self, sealed: &[u8]) -> Result<E2eePasskeyUnlock, JsValue> {
         self.inner
             .open(sealed)
             .map(|inner| E2eePasskeyUnlock { inner })
             .map_err(to_js)
+    }
+
+    /// Opens a hand-off that must carry `secret`, the hand-off secret the
+    /// server gave this app for it, and be of `credentialId`, the passkey
+    /// the person chose to turn on. Frees the key. The result may seal a
+    /// wrap (`E2eeDevice.sealPasskeyWrapFromHandoff`); the passkey's output
+    /// stays inside it.
+    #[wasm_bindgen(js_name = openWithSecret)]
+    pub fn open_with_secret(
+        self,
+        sealed: &[u8],
+        secret: &[u8],
+        credential_id: &[u8],
+    ) -> Result<E2eeAuthenticatedUnlock, JsValue> {
+        self.inner
+            .open_with_secret(sealed, secret, credential_id)
+            .map(|inner| E2eeAuthenticatedUnlock { inner })
+            .map_err(to_js)
+    }
+}
+
+/// A passkey prompt's result that a page handed to this app with the
+/// hand-off secret the app expected.
+#[wasm_bindgen]
+pub struct E2eeAuthenticatedUnlock {
+    inner: ircord_e2ee::AuthenticatedUnlock,
+}
+
+#[wasm_bindgen]
+impl E2eeAuthenticatedUnlock {
+    /// The passkey's credential ID, the passkey the wrap is for.
+    #[wasm_bindgen(getter, js_name = credentialId)]
+    pub fn credential_id(&self) -> Vec<u8> {
+        self.inner.credential_id.clone()
     }
 }
 
