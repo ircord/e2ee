@@ -2,8 +2,9 @@
 //!
 //! `cargo run -p ircord-e2ee --example generate-vectors --features test-vectors`
 //!
-//! Deterministic files come out identical; `dm.json` gets fresh keys each
-//! run, so regenerate it only when its format changes.
+//! Deterministic files come out identical; `dm.json` and `handoff.json` get
+//! fresh keys each run, so regenerate them only when their format changes.
+//! `state-v2.json` was saved by the version 2 core and is never written.
 
 use std::path::PathBuf;
 

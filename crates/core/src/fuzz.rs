@@ -230,3 +230,85 @@ pub fn group_device(data: &[u8]) {
         );
     }
 }
+
+const SEED_PRF: [u8; 32] = [0x42; 32];
+
+struct PasskeyFixture {
+    identity: crate::AccountIdentity,
+    wrap: Vec<u8>,
+    record: Vec<u8>,
+    handoff_key: crate::HandoffKey,
+    handoff: Vec<u8>,
+}
+
+fn passkey_fixture() -> &'static PasskeyFixture {
+    static FIXTURE: OnceLock<PasskeyFixture> = OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        // Keys of their own, so that no vector opens under them.
+        let identity = crate::AccountIdentity::from_seed(&[0x33; 32]);
+        let wrap = crate::passkey::PasskeyWrap::seal_raw(
+            "alice",
+            identity.public_key(),
+            &identity.seed(),
+            b"credential",
+            &SEED_PRF,
+            [2; 32],
+            [3; 12],
+        )
+        .expect("valid")
+        .to_bytes();
+        let record = crate::passkey::AccountRecord::seal_with(
+            &identity,
+            "alice",
+            7,
+            r#"{"verified":[]}"#,
+            [4; 12],
+        )
+        .expect("valid")
+        .to_bytes();
+        let handoff_key = crate::HandoffKey::from_seed(&[5; 32]).expect("key");
+        let handoff =
+            crate::seal_handoff(&handoff_key.public_key(), b"credential", &SEED_PRF).expect("seal");
+        PasskeyFixture {
+            identity,
+            wrap,
+            record,
+            handoff_key,
+            handoff,
+        }
+    })
+}
+
+/// A passkey wrap, an account record and a passkey hand-off, as seeds.
+pub fn passkey_seeds() -> [Vec<u8>; 3] {
+    let f = passkey_fixture();
+    [f.wrap.clone(), f.record.clone(), f.handoff.clone()]
+}
+
+/// Passkey wraps, account records and passkey hand-offs on arbitrary bytes.
+/// Anything accepted re-encodes to what was parsed, and only the seed wrap
+/// and record open under the seed's keys.
+pub fn passkey(data: &[u8]) {
+    let f = passkey_fixture();
+    if let Ok(wrap) = crate::PasskeyWrap::from_bytes(data) {
+        assert_eq!(wrap.to_bytes(), data, "wrap round trip");
+        if let Ok(identity) = wrap.open(&SEED_PRF) {
+            assert_eq!(data, f.wrap, "only the sealed wrap opens");
+            assert_eq!(identity.public_key(), f.identity.public_key());
+        }
+    }
+    if let Ok(record) = crate::AccountRecord::from_bytes(data) {
+        assert_eq!(record.to_bytes(), data, "record round trip");
+        if let Ok((counter, _)) = crate::passkey::open_record(&f.identity, "alice", 0, data) {
+            assert_eq!(data, f.record, "only the sealed record opens");
+            assert_eq!(counter, 7);
+        }
+    }
+    if let Ok(unlock) = f.handoff_key.open(data) {
+        assert!(!unlock.credential_id.is_empty());
+    }
+    let device = crate::DeviceKey::from_seed(&[6; 32]);
+    if let Ok(identity) = crate::passkey::open_identity(&device, &f.identity.public_key(), data) {
+        assert_eq!(identity.public_key(), f.identity.public_key());
+    }
+}

@@ -66,3 +66,10 @@ path = "fuzz_targets/group_device.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "passkey"
+path = "fuzz_targets/passkey.rs"
+test = false
+doc = false
+bench = false

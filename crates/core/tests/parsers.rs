@@ -235,3 +235,37 @@ fn file_and_group_id_parsers() {
         fuzz::file(&rng.bytes(64));
     }
 }
+
+#[test]
+fn passkey_parsers() {
+    let mut rng = XorShift(9);
+    let mut seeds = fuzz::passkey_seeds().to_vec();
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../../test-vectors/passkey.json")).unwrap();
+    for (group, key) in [("wraps", "wrap"), ("records", "record")] {
+        for kind in ["valid", "invalid"] {
+            for case in v[group][kind].as_array().unwrap() {
+                seeds.push(hex_field(case, key));
+            }
+        }
+    }
+    let h: serde_json::Value =
+        serde_json::from_str(include_str!("../../../test-vectors/handoff.json")).unwrap();
+    for kind in ["valid", "invalid"] {
+        for case in h[kind].as_array().unwrap() {
+            seeds.push(hex_field(case, "sealed"));
+        }
+        for case in h["identity"][kind].as_array().unwrap() {
+            seeds.push(hex_field(case, "sealed"));
+        }
+    }
+    for s in &seeds {
+        fuzz::passkey(s);
+        for m in mutations(s, &mut rng, 150) {
+            fuzz::passkey(&m);
+        }
+    }
+    for _ in 0..5000 {
+        fuzz::passkey(&rng.bytes(200));
+    }
+}

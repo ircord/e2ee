@@ -58,6 +58,12 @@ pub enum Error {
     #[error("not allowed in this group: {0}")]
     NotAdmin(String),
 
+    /// A passkey's copy of the identity key, the account record, or a
+    /// passkey hand-off does not open, or belongs to another account or
+    /// identity key (`docs/wire.md` section 12).
+    #[error("passkey: {0}")]
+    Passkey(&'static str),
+
     /// The operation needs state this device does not have.
     #[error("{0}")]
     State(&'static str),

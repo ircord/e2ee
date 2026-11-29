@@ -708,8 +708,8 @@ fn a_phase_1_state_opens_and_keeps_its_dm() {
     assert_eq!(state[0], 1, "a format 1 state");
     let mut bob = Device::open(MemoryStorage::with_state(state)).unwrap();
     let joined = bob.join_dm(&unhex(&v["steps"][0]["welcome"])).unwrap();
-    assert_eq!(bob.export_state()[0], 2, "saved as format 2");
-    // Saved again, it is format 2 and opens.
+    assert_eq!(bob.export_state()[0], 3, "saved as format 3");
+    // Saved again, it is format 3 and opens.
     let again = Device::open(MemoryStorage::with_state(bob.export_state().to_vec())).unwrap();
     assert_eq!(again.groups(), vec![(joined.group_id, "alice".to_owned())]);
     assert!(!again.is_group(&again.groups()[0].0).unwrap());

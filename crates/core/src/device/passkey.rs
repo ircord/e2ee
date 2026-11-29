@@ -1,0 +1,194 @@
+//! The identity key on more than one device: adding a device with a
+//! passkey, handing the identity key over with a code approval, and the
+//! account record (`docs/wire.md` sections 3.2 and 12).
+
+use super::*;
+use crate::passkey::{
+    AccountRecord, MAX_RECORD_COUNTER, PasskeyWrap, open_identity, open_record, seal_identity,
+};
+
+/// An account record, opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordOpened {
+    pub counter: u64,
+    /// The record's JSON object (`docs/wire.md` 12.4).
+    pub json: String,
+}
+
+impl<S: Storage> Device<S> {
+    /// Sets up a device from a passkey: opens the passkey's copy of the
+    /// identity key with the passkey's PRF output, and certifies the new
+    /// device with it. `identity_key` is the key the key directory publishes
+    /// for the account; the copy must be of that key. Nothing is saved
+    /// unless every check passes.
+    pub fn create_from_passkey(
+        storage: S,
+        account: &str,
+        wrap: &[u8],
+        prf: &[u8],
+        identity_key: [u8; 32],
+    ) -> Result<Self> {
+        validate_account(account)?;
+        let key = DeviceKey::generate()?;
+        let state = State {
+            format: STATE_FORMAT,
+            account: account.to_owned(),
+            device_id: DeviceId::random()?,
+            device_seed: *key.seed(),
+            identity_seed: None,
+            certificate: None,
+            trust: TrustStore::default(),
+            groups: BTreeMap::new(),
+            parts: PartBuffer::default(),
+            record_counter: 0,
+            mls: Vec::new(),
+        };
+        let mut device = Self::assemble(storage, state)?;
+        device.unlock(wrap, prf, identity_key)?;
+        device.persist()?;
+        Ok(device)
+    }
+
+    /// Takes the identity key from a passkey's copy on a device that lacks
+    /// it: one waiting for a code approval, which then certifies itself, or
+    /// one approved by a device that did not hand the key over. The copy
+    /// must be of the identity key this device pinned for its account, or
+    /// when it has none, of `identity_key`, the key the directory publishes.
+    pub fn unlock_with_passkey(
+        &mut self,
+        wrap: &[u8],
+        prf: &[u8],
+        identity_key: [u8; 32],
+    ) -> Result<()> {
+        self.transact(|d| d.unlock(wrap, prf, identity_key))
+    }
+
+    fn unlock(&mut self, wrap: &[u8], prf: &[u8], identity_key: [u8; 32]) -> Result<()> {
+        let wrap = PasskeyWrap::from_bytes(wrap)?;
+        if wrap.account != self.state.account {
+            return Err(Error::Passkey("the passkey's copy is of another account"));
+        }
+        let expected = self
+            .state
+            .trust
+            .get(&self.state.account)
+            .map_or(identity_key, |p| p.identity_key);
+        if wrap.identity_key != expected {
+            return Err(Error::Passkey(
+                "the passkey's copy is of another identity key of this account",
+            ));
+        }
+        let identity = wrap.open(prf)?;
+        self.take_identity(identity)
+    }
+
+    /// Installs the identity key that a code approval handed over with the
+    /// certificate (`docs/wire.md` 3.2.1), sealed to this device's key by
+    /// `seal_identity_for`. It must be the key that signed this device's
+    /// certificate, so install the certificate first.
+    pub fn install_identity(&mut self, sealed: &[u8]) -> Result<()> {
+        let identity_key = self.own_certificate()?.identity_key;
+        let identity = open_identity(&self.key, &identity_key, sealed)?;
+        self.transact(|d| d.take_identity(identity))
+    }
+
+    /// Makes `identity` this device's identity key: certifies the device
+    /// with it if it has no certificate yet. Runs inside a transaction or
+    /// before the first save.
+    fn take_identity(&mut self, identity: AccountIdentity) -> Result<()> {
+        let identity_key = identity.public_key();
+        if let Some(held) = &self.identity {
+            return if held.public_key() == identity_key {
+                Ok(())
+            } else {
+                Err(Error::State("this device holds another identity key"))
+            };
+        }
+        match &self.certificate {
+            Some(cert) if cert.identity_key != identity_key => {
+                return Err(Error::Passkey(
+                    "the identity key did not sign this device's certificate",
+                ));
+            }
+            Some(_) => {}
+            None => {
+                let account = self.state.account.clone();
+                self.state.trust.check(&account, &identity_key)?;
+                let cert = DeviceCertificate::sign(
+                    &identity,
+                    &account,
+                    self.state.device_id,
+                    self.key.public_key(),
+                );
+                self.state.trust.pin_new(&account, identity_key);
+                self.state.certificate = Some(cert.to_bytes());
+                self.certificate = Some(cert);
+            }
+        }
+        self.state.identity_seed = Some(*identity.seed());
+        self.identity = Some(identity);
+        Ok(())
+    }
+
+    fn held_identity(&self) -> Result<&AccountIdentity> {
+        self.identity
+            .as_ref()
+            .ok_or(Error::State("this device does not hold the identity key"))
+    }
+
+    /// Seals the identity key to the device that made `request`, for the
+    /// code approval's handover (`docs/wire.md` 3.2.1): only that device can
+    /// open it, so recording the approval and later guessing its code yields
+    /// nothing. Checks the request as `certify_device` does. Needs the
+    /// identity key.
+    pub fn seal_identity_for(&self, request: &[u8]) -> Result<Vec<u8>> {
+        let identity = self.held_identity()?;
+        let request = CertificateRequest::from_bytes(request)?;
+        if request.account != self.state.account {
+            return Err(Error::InvalidCertificate("request is for another account"));
+        }
+        seal_identity(identity, &request.device_key)
+    }
+
+    /// Seals the identity key under a passkey's PRF output, for the server
+    /// to store. `credential_id` is the passkey's WebAuthn credential ID.
+    /// Needs the identity key. Changes nothing on this device.
+    pub fn seal_passkey_wrap(&self, credential_id: &[u8], prf: &[u8]) -> Result<Vec<u8>> {
+        let identity = self.held_identity()?;
+        Ok(PasskeyWrap::seal(identity, &self.state.account, credential_id, prf)?.to_bytes())
+    }
+
+    /// Seals the account record's JSON object with a counter one above the
+    /// highest this device has opened. Changes nothing on this device: it
+    /// remembers a counter only from a record it opens, so open the record
+    /// the server keeps once it accepted this one. Needs the identity key.
+    pub fn seal_account_record(&self, json: &str) -> Result<Vec<u8>> {
+        let identity = self.held_identity()?;
+        let counter = self.state.record_counter + 1;
+        if counter > MAX_RECORD_COUNTER {
+            return Err(Error::State("the account record counter is exhausted"));
+        }
+        let nonce = crate::codec::random()?;
+        Ok(
+            AccountRecord::seal_with(identity, &self.state.account, counter, json, nonce)?
+                .to_bytes(),
+        )
+    }
+
+    /// Opens this account's record. Refuses one with a counter below the
+    /// highest this device has seen, and remembers the counter. Needs the
+    /// identity key.
+    pub fn open_account_record(&mut self, bytes: &[u8]) -> Result<RecordOpened> {
+        let identity = self.held_identity()?;
+        let (counter, json) = open_record(
+            identity,
+            &self.state.account,
+            self.state.record_counter,
+            bytes,
+        )?;
+        self.transact(|d| {
+            d.state.record_counter = d.state.record_counter.max(counter);
+            Ok(RecordOpened { counter, json })
+        })
+    }
+}

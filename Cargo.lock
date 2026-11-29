@@ -803,6 +803,7 @@ dependencies = [
  "base64",
  "ed25519-dalek",
  "getrandom 0.2.17",
+ "hkdf 0.12.4",
  "ircord-e2ee",
  "openmls",
  "openmls_memory_storage",

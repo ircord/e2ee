@@ -88,6 +88,7 @@ fn to_js(e: Error) -> JsValue {
         Error::Membership(_) => "membership",
         Error::NeedsUpdate { .. } => "needs-update",
         Error::NotAdmin(_) => "not-admin",
+        Error::Passkey(_) => "passkey",
         Error::State(_) => "state",
         Error::UnknownGroup => "unknown-group",
         Error::Mls(_) => "mls",
@@ -212,6 +213,11 @@ fn applied(c: &CommitApplied) -> JsValue {
         .done()
 }
 
+fn key32(what: &str, b: &[u8]) -> Result<[u8; 32], JsValue> {
+    b.try_into()
+        .map_err(|_| js_error("malformed", &format!("{what} must be 32 bytes")))
+}
+
 fn group_id(s: &str) -> Result<GroupIdBytes, JsValue> {
     GroupIdBytes::from_hex(s).map_err(to_js)
 }
@@ -263,6 +269,24 @@ impl E2eeDevice {
     #[wasm_bindgen(js_name = createDevice)]
     pub fn create_device(store: StateStore, account: &str) -> Result<E2eeDevice, JsValue> {
         Device::create_device(JsStorage(store), account)
+            .map(|inner| Self { inner })
+            .map_err(to_js)
+    }
+
+    /// A further device of an account, added with a passkey: opens the
+    /// passkey's copy of the identity key (`wrap`) with the passkey's PRF
+    /// output, and certifies itself. `identityKey` is the key the directory
+    /// publishes for the account. Nothing is saved unless it succeeds.
+    #[wasm_bindgen(js_name = createFromPasskey)]
+    pub fn create_from_passkey(
+        store: StateStore,
+        account: &str,
+        wrap: &[u8],
+        prf: &[u8],
+        identity_key: &[u8],
+    ) -> Result<E2eeDevice, JsValue> {
+        let identity_key = key32("identity key", identity_key)?;
+        Device::create_from_passkey(JsStorage(store), account, wrap, prf, identity_key)
             .map(|inner| Self { inner })
             .map_err(to_js)
     }
@@ -334,6 +358,60 @@ impl E2eeDevice {
     #[wasm_bindgen(js_name = installCertificate)]
     pub fn install_certificate(&mut self, certificate: &[u8]) -> Result<(), JsValue> {
         self.inner.install_certificate(certificate).map_err(to_js)
+    }
+
+    /// Takes the identity key from a passkey's copy, on a device waiting for
+    /// a code (it then certifies itself) or one approved without the key.
+    #[wasm_bindgen(js_name = unlockWithPasskey)]
+    pub fn unlock_with_passkey(
+        &mut self,
+        wrap: &[u8],
+        prf: &[u8],
+        identity_key: &[u8],
+    ) -> Result<(), JsValue> {
+        let identity_key = key32("identity key", identity_key)?;
+        self.inner
+            .unlock_with_passkey(wrap, prf, identity_key)
+            .map_err(to_js)
+    }
+
+    /// Installs the identity key that a code approval handed over (the
+    /// handover's `identity`), after the certificate.
+    #[wasm_bindgen(js_name = installIdentity)]
+    pub fn install_identity(&mut self, sealed: &[u8]) -> Result<(), JsValue> {
+        self.inner.install_identity(sealed).map_err(to_js)
+    }
+
+    /// Seals the identity key to the device that made a certificate
+    /// request, for a code approval's handover. Needs the identity key.
+    #[wasm_bindgen(js_name = sealIdentityFor)]
+    pub fn seal_identity_for(&self, request: &[u8]) -> Result<Vec<u8>, JsValue> {
+        self.inner.seal_identity_for(request).map_err(to_js)
+    }
+
+    /// Seals the identity key under a passkey's PRF output for the server.
+    #[wasm_bindgen(js_name = sealPasskeyWrap)]
+    pub fn seal_passkey_wrap(&self, credential_id: &[u8], prf: &[u8]) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .seal_passkey_wrap(credential_id, prf)
+            .map_err(to_js)
+    }
+
+    /// Seals the account record's JSON text, with the next counter. Changes
+    /// nothing: open the record the server keeps once it accepted this one.
+    #[wasm_bindgen(js_name = sealAccountRecord)]
+    pub fn seal_account_record(&self, json: &str) -> Result<Vec<u8>, JsValue> {
+        self.inner.seal_account_record(json).map_err(to_js)
+    }
+
+    /// Opens the account record. Returns `{ counter, json }`.
+    #[wasm_bindgen(js_name = openAccountRecord)]
+    pub fn open_account_record(&mut self, record: &[u8]) -> Result<JsValue, JsValue> {
+        let r = self.inner.open_account_record(record).map_err(to_js)?;
+        Ok(Obj::new()
+            .set("counter", r.counter as f64)
+            .set("json", r.json.as_str())
+            .done())
     }
 
     /// `count` single-use key packages, as an array of `Uint8Array`.
@@ -864,4 +942,66 @@ pub fn envelope_class(tag_value: &str) -> Result<String, JsValue> {
         ircord_e2ee::Class::Auxiliary => "a",
     }
     .into())
+}
+
+/// The PRF extension's `first` input for the passkey unlock, as text; the
+/// page passes its UTF-8 bytes.
+#[wasm_bindgen(js_name = passkeyPrfInput)]
+pub fn passkey_prf_input() -> String {
+    ircord_e2ee::PRF_INPUT.into()
+}
+
+/// Reads a passkey wrap without opening it: `{ account, identityKey,
+/// credentialId }`.
+#[wasm_bindgen(js_name = parsePasskeyWrap)]
+pub fn parse_passkey_wrap(wrap: &[u8]) -> Result<JsValue, JsValue> {
+    let w = ircord_e2ee::PasskeyWrap::from_bytes(wrap).map_err(to_js)?;
+    Ok(Obj::new()
+        .set("account", w.account.as_str())
+        .set("identityKey", bytes(&w.identity_key))
+        .set("credentialId", bytes(&w.credential_id))
+        .done())
+}
+
+/// Seals a passkey's credential ID and PRF output to a desktop app's
+/// one-time public key (`docs/wire.md` 12.5).
+#[wasm_bindgen(js_name = sealHandoff)]
+pub fn seal_handoff(
+    public_key: &[u8],
+    credential_id: &[u8],
+    prf: &[u8],
+) -> Result<Vec<u8>, JsValue> {
+    let public_key = key32("hand-off key", public_key)?;
+    ircord_e2ee::seal_handoff(&public_key, credential_id, prf).map_err(to_js)
+}
+
+/// A desktop app's one-time key for a passkey hand-off. Kept in memory for
+/// one sign-in or unlock; never saved.
+#[wasm_bindgen]
+pub struct E2eeHandoffKey {
+    inner: ircord_e2ee::HandoffKey,
+}
+
+#[wasm_bindgen]
+impl E2eeHandoffKey {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Result<E2eeHandoffKey, JsValue> {
+        ircord_e2ee::HandoffKey::generate()
+            .map(|inner| Self { inner })
+            .map_err(to_js)
+    }
+
+    #[wasm_bindgen(getter, js_name = publicKey)]
+    pub fn public_key(&self) -> Vec<u8> {
+        self.inner.public_key().to_vec()
+    }
+
+    /// Opens what the page sealed: `{ credentialId, prf }`.
+    pub fn open(&self, sealed: &[u8]) -> Result<JsValue, JsValue> {
+        let u = self.inner.open(sealed).map_err(to_js)?;
+        Ok(Obj::new()
+            .set("credentialId", bytes(&u.credential_id))
+            .set("prf", bytes(u.prf.as_ref()))
+            .done())
+    }
 }

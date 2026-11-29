@@ -5,12 +5,18 @@
 //! Requests: `{"op": "create", "account": ...}`, `key_packages {n}`,
 //! `start_dm {peer, kps}`, `join {welcome}`, `encrypt {group, text}`,
 //! `receive {tag, account}`, `self_update {group}`, `confirm {group}`,
-//! `process_commit {commit}`, `security_code {peer}`, `identity_key`.
+//! `process_commit {commit}`, `security_code {peer}`, `identity_key`;
+//! for passkeys `passkey_wrap {credential, prf}`, `account_record {json}`,
+//! `seal_handoff {public_key, credential, prf}`, `handoff_key` (a one-time
+//! key this peer keeps) and `add_from_handoff {account, sealed, wrap,
+//! identity_key}`, which adds a throwaway device from a wrap.
 //! Replies are `{"ok": ...}` or `{"error": ..., "code": ...}`.
 
 use std::io::{BufRead as _, Write as _};
 
-use ircord_e2ee_native::{Body, Device, Error, GroupIdBytes, MemoryStorage, Payload, Received};
+use ircord_e2ee_native::{
+    Body, Device, Error, GroupIdBytes, HandoffKey, MemoryStorage, Payload, Received, seal_handoff,
+};
 use serde_json::{Value, json};
 
 fn hex(b: &[u8]) -> String {
@@ -48,12 +54,20 @@ fn code(e: &Error) -> &'static str {
         Error::Membership(_) => "membership",
         Error::Mls(_) => "mls",
         Error::Malformed { .. } => "malformed",
+        Error::Passkey(_) => "passkey",
         _ => "error",
     }
 }
 
+fn key32(s: &str) -> Result<[u8; 32], String> {
+    unhex(s)?
+        .try_into()
+        .map_err(|_| "expected 32 bytes".to_string())
+}
+
 fn handle(
     device: &mut Option<Device<MemoryStorage>>,
+    handoff: &mut Option<HandoffKey>,
     req: &Value,
 ) -> Result<Value, (String, &'static str)> {
     let op = field(req, "op").map_err(|e| (e, "request"))?;
@@ -63,6 +77,41 @@ fn handle(
         let account = field(req, "account").map_err(bad)?;
         *device = Some(Device::create_account(MemoryStorage::new(), account).map_err(core)?);
         return Ok(Value::Null);
+    }
+    let bytes = |k: &str| unhex(field(req, k).map_err(bad)?).map_err(bad);
+    match op {
+        "handoff_key" => {
+            let key = HandoffKey::generate().map_err(core)?;
+            let public = hex(&key.public_key());
+            *handoff = Some(key);
+            return Ok(json!(public));
+        }
+        "seal_handoff" => {
+            let public = key32(field(req, "public_key").map_err(bad)?).map_err(bad)?;
+            let sealed = seal_handoff(&public, &bytes("credential")?, &bytes("prf")?);
+            return Ok(json!(hex(&sealed.map_err(core)?)));
+        }
+        "add_from_handoff" => {
+            let key = handoff
+                .as_ref()
+                .ok_or(("no hand-off key yet".to_string(), "request"))?;
+            let unlock = key.open(&bytes("sealed")?).map_err(core)?;
+            let identity_key = key32(field(req, "identity_key").map_err(bad)?).map_err(bad)?;
+            let added = Device::create_from_passkey(
+                MemoryStorage::new(),
+                field(req, "account").map_err(bad)?,
+                &bytes("wrap")?,
+                unlock.prf.as_ref(),
+                identity_key,
+            )
+            .map_err(core)?;
+            return Ok(json!({
+                "credential": hex(&unlock.credential_id),
+                "identityKey": hex(&added.identity_key().unwrap_or_default()),
+                "holdsIdentity": added.holds_identity(),
+            }));
+        }
+        _ => {}
     }
     let d = device
         .as_mut()
@@ -138,6 +187,12 @@ fn handle(
             let a = d.process_commit(&c).map_err(core)?;
             json!({"epoch": a.epoch})
         }
+        "passkey_wrap" => json!(hex(&d
+            .seal_passkey_wrap(&bytes("credential")?, &bytes("prf")?)
+            .map_err(core)?)),
+        "account_record" => json!(hex(&d
+            .seal_account_record(field(req, "json").map_err(bad)?)
+            .map_err(core)?)),
         "security_code" => json!(
             d.security_code(field(req, "peer").map_err(bad)?)
                 .map_err(core)?
@@ -149,6 +204,7 @@ fn handle(
 
 fn main() {
     let mut device = None;
+    let mut handoff = None;
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -157,7 +213,7 @@ fn main() {
             continue;
         }
         let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(req) => match handle(&mut device, &req) {
+            Ok(req) => match handle(&mut device, &mut handoff, &req) {
                 Ok(v) => json!({"ok": v}),
                 Err((error, code)) => json!({"error": error, "code": code}),
             },

@@ -47,6 +47,7 @@ mod file;
 mod group;
 pub mod handshake;
 mod identity;
+mod passkey;
 mod payload;
 mod provider;
 mod security_code;
@@ -61,7 +62,7 @@ pub mod test_vectors;
 pub use device::{
     Accepted, Commit, CommitApplied, Conversation, Device, DeviceListChecked, DeviceRef, DmStarted,
     GROUP_ID_LEN, GroupCreated, GroupIdBytes, GroupJoined, IdentityChange, Joined, Received,
-    Resolution,
+    RecordOpened, Resolution,
 };
 pub use envelope::{
     Class, DEFAULT_TAG_BUDGET, ENVELOPE_VERSION, Envelope, MAX_TAG_VALUE_LEN, PLACEHOLDER_BODY,
@@ -76,6 +77,10 @@ pub use group::{
 pub use identity::{
     AccountIdentity, CERTIFICATE_VERSION, CertificateRequest, DeviceCertificate, DeviceId,
     DeviceKey, MAX_ACCOUNT_LEN, validate_account,
+};
+pub use passkey::{
+    AccountRecord, HandoffKey, MAX_CREDENTIAL_ID_LEN, MAX_RECORD_COUNTER, MAX_RECORD_LEN,
+    PASSKEY_VERSION, PRF_INPUT, PRF_LEN, PasskeyUnlock, PasskeyWrap, seal_handoff,
 };
 pub use payload::{
     Attachment, Body, ControlOp, Gif, Kind, MAX_PARTS, MAX_PAYLOAD_LEN, MessageId, PAYLOAD_VERSION,

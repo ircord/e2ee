@@ -20,8 +20,12 @@ for groups of up to 32 accounts (with a title and admins inside MLS), the
 ordering rule that settles competing commits on every device alike, rejoin
 requests, the message envelope with splitting at the IRC tag budget,
 payloads, security codes for verification, the handshake objects the
-backends carry over IRC, and a storage interface. Keys live only on
-devices. There is no recovery key, no server backup and no history archive.
+backends carry over IRC, and a storage interface. Every approved device
+holds the account's identity key. A person can also add a device with a
+passkey instead of a code from another device: the identity key, sealed
+under a secret only that passkey produces (the WebAuthn PRF extension), is
+the one thing a server may store, and only when the person turns it on.
+There is no recovery key, no message backup and no history archive.
 Two IRCord servers signed in to one account are detected, not supported.
 
 The wire format is specified in [docs/wire.md](docs/wire.md).
@@ -85,6 +89,19 @@ const group = device.createGroup("Weekend plans", keyPackagesOfEveryone);
 // Each device settles an epoch from the candidate commits its backend
 // collected, in the order the IRC server stamped them.
 const { accepted, rejected } = device.applyCandidates(groupId, candidates);
+```
+
+Adding a device with a passkey (`docs/wire.md` section 12):
+
+```js
+// On a device that holds the identity key, once per passkey the person
+// turns on; `prf` is the passkey's PRF output for passkeyPrfInput().
+const wrap = device.sealPasskeyWrap(credentialId, prf);   // store on the server
+// On a new device, after one passkey prompt:
+const added = E2eeDevice.createFromPasskey(store, "alice", wrap, prf, directoryIdentityKey);
+// A desktop app hands its one-time key to the browser page and opens the result.
+const key = new E2eeHandoffKey();                         // key.publicKey goes in the page address
+const { credentialId, prf } = key.open(sealedFromThePage); // the page called sealHandoff()
 ```
 
 Errors are thrown as `Error` objects with a `code`, such as

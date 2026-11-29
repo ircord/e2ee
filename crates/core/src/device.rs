@@ -25,11 +25,14 @@ use crate::trust::{Trust, TrustStore, TrustStoreV1};
 use crate::{CIPHERSUITE, GROUP_PAST_EPOCHS, MAX_PAST_EPOCHS, PADDING};
 
 mod groups;
+mod passkey;
 
 pub use groups::{Accepted, GroupCreated, GroupJoined, Resolution};
+pub use passkey::RecordOpened;
 
-/// Version of the state blob's layout. Format 1 (phase 1) still opens.
-const STATE_FORMAT: u32 = 2;
+/// Version of the state blob's layout. Formats 1 (phase 1) and 2 (groups)
+/// still open.
+const STATE_FORMAT: u32 = 3;
 
 /// Bytes a group id has. Ids are random and fixed for the life of a group.
 pub const GROUP_ID_LEN: usize = 16;
@@ -165,6 +168,9 @@ struct State {
     trust: TrustStore,
     groups: BTreeMap<Vec<u8>, GroupMeta>,
     parts: PartBuffer,
+    /// The highest account record counter this device has seen or written
+    /// (`docs/wire.md` 12.4).
+    record_counter: u64,
     mls: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -226,6 +232,52 @@ impl StateV1 {
             trust: take(&mut self.trust).into(),
             groups,
             parts: take(&mut self.parts),
+            record_counter: 0,
+            mls: take(&mut self.mls),
+        }
+    }
+}
+
+/// State format 2, as the version 2 core wrote it: format 3 without the
+/// account record counter.
+#[derive(Deserialize)]
+struct StateV2 {
+    format: u32,
+    account: String,
+    device_id: DeviceId,
+    device_seed: [u8; 32],
+    identity_seed: Option<[u8; 32]>,
+    certificate: Option<Vec<u8>>,
+    trust: TrustStore,
+    groups: BTreeMap<Vec<u8>, GroupMeta>,
+    parts: PartBuffer,
+    mls: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Drop for StateV2 {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.device_seed.zeroize();
+        if let Some(seed) = self.identity_seed.as_mut() {
+            seed.zeroize();
+        }
+    }
+}
+
+impl StateV2 {
+    fn upgrade(mut self) -> State {
+        use core::mem::take;
+        State {
+            format: STATE_FORMAT,
+            account: take(&mut self.account),
+            device_id: self.device_id,
+            device_seed: self.device_seed,
+            identity_seed: self.identity_seed,
+            certificate: take(&mut self.certificate),
+            trust: take(&mut self.trust),
+            groups: take(&mut self.groups),
+            parts: take(&mut self.parts),
+            record_counter: 0,
             mls: take(&mut self.mls),
         }
     }
@@ -463,6 +515,7 @@ impl<S: Storage> Device<S> {
             trust,
             groups: BTreeMap::new(),
             parts: PartBuffer::default(),
+            record_counter: 0,
             mls: Vec::new(),
         };
         Self::start(storage, state)
@@ -484,6 +537,7 @@ impl<S: Storage> Device<S> {
             trust: TrustStore::default(),
             groups: BTreeMap::new(),
             parts: PartBuffer::default(),
+            record_counter: 0,
             mls: Vec::new(),
         };
         Self::start(storage, state)
@@ -515,6 +569,11 @@ impl<S: Storage> Device<S> {
                 let v1: StateV1 = postcard::from_bytes(bytes).map_err(bad)?;
                 debug_assert_eq!(v1.format, 1);
                 Ok(v1.upgrade())
+            }
+            2 => {
+                let v2: StateV2 = postcard::from_bytes(bytes).map_err(bad)?;
+                debug_assert_eq!(v2.format, 2);
+                Ok(v2.upgrade())
             }
             STATE_FORMAT => postcard::from_bytes(bytes).map_err(bad),
             _ => Err(malformed("device state", "unknown format")),

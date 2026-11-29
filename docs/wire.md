@@ -1,11 +1,14 @@
 # IRCord end-to-end encryption: wire specification
 
-Version 2, experimental. This document is the reference for every byte the
+Version 3, experimental. This document is the reference for every byte the
 core reads or writes. Version 1 covered encrypted direct messages (phase 1).
 Version 2 adds encrypted groups of several accounts, members on any IRCord
 server of one IRC network, signed device lists, and the handshake objects
 that carry key packages, commits and Welcomes over IRC (section 11).
-Message envelopes are unchanged: they stay `1.m` and `1.a`. It has not been
+Version 3 puts the identity key on every approved device: the approval
+with a code (3.2.1) now hands it over, and a device can be added with a
+passkey instead of a code (section 12). No byte layout of version 2
+changes; message envelopes stay `1.m` and `1.a`. It has not been
 reviewed; the design it implements was agreed in
 [ircord/issues#19](https://github.com/ircord/issues/issues/19).
 
@@ -35,6 +38,13 @@ key (section 4), the server cannot add a device of that account that the
 device accepts. Before that, on first contact, the device takes the
 identity key the server presents: only comparing security codes (4.1)
 detects a server that substituted its own.
+
+An account that turns on a passkey for adding devices (section 12) also
+relies on the pages that prompt for that passkey. The prompt runs on a page
+the server serves, so a server that serves an altered page can take the
+passkey's secret during any prompt and, with the copy it stores, the
+identity key. Whoever holds the identity key can add devices that everyone
+accepts. Accounts that leave the passkey off are not affected.
 
 ## 2. Notation
 
@@ -99,9 +109,86 @@ made with the device key, over the preceding fields: proof that the
 requester holds the device key. The certifying device MUST check it and MUST
 check that `account` is its own account.
 
-How the request and the certificate travel between the two devices (the
-approval handshake, with its QR code or short code) is not part of this
-version of the specification.
+#### 3.2.1 Approval with a code
+
+The request and the certificate travel between the two devices through the
+backend's approval relay, which sees everything except the approval code:
+20 uniformly random decimal digits that the new device shows, in groups of
+five and as the QR code text `ircord-e2ee-approve:2:<digits>`, and that the
+person carries to the approving device by scanning or typing. Two keys come
+from the code's ASCII digits, each
+`HKDF-SHA256(salt = 32 zero bytes, ikm = code, info)` of 32 bytes: `k_req`
+with info `ircord-e2ee/1 approval request` and `k_hand` with info
+`ircord-e2ee/1 approval handover`.
+
+1. The new device posts `R || HMAC-SHA256(k_req, R)`, where `R` is its
+   certificate request, to the relay mailbox `pending`, from its own device
+   id. It posts it again every 8 minutes (the relay forgets after 10) and
+   keeps showing the same code.
+2. The approving device lists `pending`, takes the code from the person,
+   and certifies only a request whose HMAC verifies under it. A server
+   cannot make such a request without the code. It sends to the new
+   device's id a 12-byte random nonce followed by the AES-256-GCM
+   ciphertext, under `k_hand` and with no associated data, of the handover
+   below, and removes the request from `pending`.
+3. The new device opens only an answer sealed under its own code. It
+   installs the certificate only if the identity key that signed it is the
+   one the key directory publishes for the account, pins the verified
+   identities, keeps the list of encrypted conversations (so that a server
+   cannot make one look unencrypted on it), and installs the identity key
+   only if it opens with its own device key and is the key that signed the
+   certificate. It then
+   publishes itself in the key directory. The approver adds it to each of
+   its conversations with an ordinary commit and Welcome (7.4.5).
+
+The handover is a JSON object; bytes in it are standard base64 with
+padding, as the backend's JSON carries them:
+
+```json
+{"certificate": "<DeviceCertificate>",
+ "identity": "<IdentityHandover>",
+ "verified": [{"account": "bob", "identityKey": "<identity key>"}],
+ "conversations": [{"conversationId": "…", "groupId": "<32 hex digits>",
+                    "peer": "bob", "on": true, "by": "alice", "at": 1795841882000}]}
+```
+
+| Field | |
+|---|---|
+| `certificate` | The new device's certificate (3.1) |
+| `identity` | The account's identity key, sealed to the new device (below), from version 3. Every approved device holds it, so any of them can approve another, sign the device list and turn on a passkey (section 12). Approvers of version 2 leave it out |
+| `verified` | The accounts whose identity the person verified (4.1), with the key verified |
+| `conversations` | The account's encrypted conversations: the client's own id for the conversation, its group id as text (7.6) or empty when it has no group now, the other account, whether encryption is on, and who turned it on or off and when (milliseconds since 1970), both optional |
+
+Unknown fields are ignored.
+
+The identity key is sealed to the new device's own key, not only under the
+code: a server that records the exchange could guess the 20-digit code
+offline at leisure, which before version 3 gained it nothing but now would
+gain the identity key. The approver seals the 32-byte seed of the identity
+key (its RFC 8032 private key) with HPKE (RFC 9180, base mode, the suite of
+12.5) to the X25519 form of the certificate request's `device_key`, the
+Montgomery u-coordinate of the same point, which the request's own
+signature and the code's HMAC already bind to the new device. The new
+device opens it with the X25519 form of its device key: the first 32 bytes
+of SHA-512 of the device seed, clamped as RFC 7748 does.
+
+```
+struct {
+    uint8  version = 1;
+    opaque enc[32];                // HPKE's encapsulated key
+    opaque sealed[48];             // the seed and the 16-byte tag
+} IdentityHandover;
+```
+
+The HPKE info is `ircord-e2ee/3 identity handover`, and the associated
+data is the version byte, the identity key and the new device's
+`device_key`. A device MUST refuse a handover that does not open, has
+trailing bytes, or holds a seed whose public key is not the identity key of
+its certificate.
+
+Because every approved device holds the
+identity key, any one of them that is compromised can certify devices that
+everyone accepts; signing a device out (3.3) does not take the key back.
 
 ### 3.3 Device list
 
@@ -526,10 +613,21 @@ not send into the group.
 An admin lets a person who started fresh back in with one commit that
 removes the old identity's devices and adds the new identity's.
 
-#### 7.4.5 Signed device lists and removals
+#### 7.4.5 Signed device lists, removals and additions
 
 When a newer device list (3.3) drops a device, the account's own devices
 remove it from every group. If none does, an admin's client does.
+
+When an account's newest device list names a device that a conversation
+lacks, the account's own devices add it. If none has done so 60 seconds
+after the list was seen, the other account's devices add it in a DM, and
+an admin's client in a group (7.4.3). A client adds only a device that the
+newest list it checked names and whose key package passes the leaf check
+(4, rule 4) under the pinned identity key: the key directory alone is never
+enough. This is what each client does, not a rule for commits: whether such
+a commit is accepted is unchanged (7.4.3, 7.5). A device never admits
+itself (external commits, section 9): a removed or stolen device still has
+a valid certificate and could otherwise come back with a server's help.
 
 #### 7.4.6 Rejoining
 
@@ -634,20 +732,22 @@ same operation returned (a tag value, a commit, a Welcome). Otherwise a
 crash can bring back an older ratchet state, which reuses spent message
 keys and can fork the group.
 
-The core of version 2 writes state format 2. It opens a format 1 blob as it
-is, with each of its groups a DM, and writes format 2 the next time it
-saves.
+The core of version 3 writes state format 3, which adds the highest account
+record counter the device has seen (12.4). It opens a format 1 blob as it
+is, with each of its groups a DM, and a format 2 blob as it is, and writes
+format 3 the next time it saves.
 
 ## 9. Not in this version
 
-- The device approval handshake and identity reset messages.
+- Identity reset messages.
 - External commits.
 - One account on two IRCord servers (4.2): detected, not supported.
 - IRC networks other than the backend's home network, and networks of
   several linked servers, whose time stamps the ordering rule (7.5) has not
   been checked against.
-- Recovery keys, server-side key backup and history archives: by design
-  there are none.
+- Recovery keys, and backups of messages or history: by design there are
+  none. The identity key may be stored sealed under a passkey, at the
+  person's choice (section 12); without that, it lives only on devices.
 
 ## 10. Test vectors
 
@@ -657,10 +757,16 @@ and requests from fixed seeds, envelopes, payloads and their canonical form,
 part splitting, security codes, device lists, group settings and rejoin
 requests (`groups.json`), handshake lines and objects (`handshake.json`),
 group ids as text (`group-ids.json`), encrypted files from fixed keys and
-nonces (`files.json`), and
+nonces (`files.json`), passkey wraps and account records from fixed seeds,
+PRF outputs, salts and nonces, with the cases a device must refuse
+(`passkey.json`), passkey hand-offs to a fixed key and identity handovers
+to a fixed device key (`handoff.json`, sealed with fresh ephemeral keys
+each time it is generated),
 a DM transcript made natively by the version 1 core that the other build
 replays from the receiving device's saved state, which is also the check
-that a format 1 state opens.
+that a format 1 state opens, and two devices' state saved by the version 2
+core (`state-v2.json`), which the other build opens, uses, and adds a
+passkey device from.
 
 ## 11. Handshake transport
 
@@ -835,5 +941,191 @@ the earlier position wins.
 A server that reorders, drops or re-stamps lines can stall or split a
 conversation. It cannot read or forge anything; a device that ends up on
 the wrong side asks back in (7.4.6).
+
+## 12. Adding a device with a passkey
+
+A device that holds the identity key can seal the key's seed under a secret
+that only one of the account's passkeys can produce, the output of the
+WebAuthn PRF extension, and the server stores the sealed copy. A new
+device asks the passkey for the same output, opens the copy, and certifies
+itself, with no other device at hand. The server stores bytes it cannot
+open and vouches for nothing. This is an alternative to the approval with a
+code (3.2.1), which stays as it is, and it is off until the person turns it
+on for a passkey. Section 1 states what it costs.
+
+Getting into existing conversations still takes a member's commit (7.4.5),
+and messages from before stay unreadable on the new device, as after a
+code.
+
+### 12.1 The passkey's secret
+
+- The client asks for the PRF extension with `eval.first` set to the
+  UTF-8 bytes of `ircord-e2ee/3 passkey unlock`, and with user verification
+  required. The browser hashes that input with its own prefix before it
+  reaches the authenticator. The output is 32 bytes.
+- The output MUST NOT reach the server. The client removes the PRF result
+  from the extension results before it sends a sign-in or registration
+  response, and the challenge of a prompt made only for the secret is the
+  client's own, with the signature discarded.
+- A client decides by the result: a passkey that returns no output cannot
+  add devices. The browser's capability flag is not a promise.
+
+### 12.2 Passkey wrap
+
+One per enabled passkey, made by a device that holds the identity key:
+
+```
+struct {
+    uint8    version = 1;
+    opaque8  account;
+    opaque   identity_key[32];     // the public key the seed must match
+    opaque16 credential_id;        // the passkey's WebAuthn credential ID, 1 to 1023 bytes
+    opaque   salt[32];             // random, for this wrap
+    opaque   nonce[12];            // random
+    opaque   sealed[48];           // the 32-byte seed and the 16-byte tag
+} PasskeyWrap;
+```
+
+`sealed` is AES-256-GCM of the identity key's 32-byte seed under the key
+`HKDF-SHA256(salt = salt, ikm = PRF output, info = "ircord-e2ee/3 passkey
+wrap")` of 32 bytes, with every field before `nonce`, as encoded, as the
+associated data. A parser MUST reject an unknown version, a malformed
+account, a credential ID of 0 or more than 1023 bytes, and trailing bytes.
+
+A wrap does not change until its passkey is removed or the account starts
+fresh, which removes it on the server.
+
+### 12.3 Opening a wrap
+
+A device opening a wrap MUST check, and install nothing unless all hold:
+
+1. the wrap's `account` is the device's own account;
+2. `identity_key` is the key the device has pinned for its own account,
+   or, when it has none yet, the key the key directory publishes for it. A
+   wrap of an identity from before a fresh start fails here;
+3. the seal opens with the passkey's output;
+4. the seed's Ed25519 public key equals `identity_key`.
+
+A device without a certificate then certifies itself with the identity key
+and pins it (4, rule 1). It reads the account's newest device list, checks
+it (3.3), signs a new one that adds itself, opens the account record
+(12.4), and publishes itself in the key directory, as an approved device
+does.
+
+### 12.4 Account record
+
+What the approval with a code hands over besides the certificate, for a
+device that has no approver: one per account, written by devices that hold
+the identity key whenever it changes.
+
+```
+struct {
+    uint8    version = 1;
+    opaque8  account;
+    opaque   identity_key[32];
+    uint64   counter;              // only goes up, at most 2^53 - 1
+    opaque   nonce[12];            // random
+    opaque24 sealed;               // the JSON and the 16-byte tag
+} AccountRecord;
+```
+
+`sealed` is AES-256-GCM of the record's JSON under the key
+`HKDF-SHA256(salt = 32 zero bytes, ikm = identity seed, info =
+"ircord-e2ee/3 account record")` of 32 bytes, with every field before
+`nonce` as the associated data. Only devices holding the identity key can
+read or write it. A parser MUST reject an unknown version, a malformed
+account, a counter above 2^53 - 1 (so that every client holds it exactly),
+a `sealed` shorter than 16 bytes or longer than 65,552, and trailing bytes.
+A device MUST refuse a record of another account or identity key, one
+whose JSON is not a JSON object of at most 65,536 bytes of UTF-8, and one
+whose counter is below the highest it has opened. It writes each new
+record with a counter one above the highest it has opened, and remembers a
+counter only from a record it opened: a record the server refused raises
+nothing, so the device can still read the server's record and merge. The
+server keeps a record only in place of one with a lower counter.
+
+The JSON holds `verified` and `conversations` exactly as in the code
+handover (3.2.1), and `devices`, one entry for each device the account
+added:
+
+```json
+{"verified": [{"account": "bob", "identityKey": "<identity key>"}],
+ "conversations": [{"conversationId": "…", "groupId": "…", "peer": "bob", "on": true}],
+ "devices": [{"deviceId": "<32 hex digits>", "added": "passkey",
+              "passkey": "YubiKey", "at": 1795841882000}]}
+```
+
+`added` is `first`, `code` or `passkey`; `passkey` is the passkey's name
+when it was one; `at` is milliseconds since 1970. A device that rewrites
+the record keeps the fields it does not know. How a device was added is
+shown only on the account's own devices: it is not in the certificate, and
+other people trust the identity key, not the way a device got it.
+
+### 12.5 Desktop hand-off
+
+A desktop app reaches a passkey only through a page in the system browser,
+so the PRF output travels from that page to the app sealed to a key only
+the app holds:
+
+1. The app makes a one-time key pair: HPKE's `DeriveKeyPair` for
+   DHKEM(X25519, HKDF-SHA256) from 32 random bytes. It adds the public key,
+   in base64url (section 2), to the page address as `unlock`.
+2. After the passkey prompt, the page seals the output and the credential
+   ID to that key and adds the result, in base64url, to the app's callback
+   as `unlock`.
+3. The app opens it, and continues as in 12.3 with the wrap of that
+   credential ID, fetched over its own session.
+
+```
+struct {
+    uint8    version = 1;
+    opaque   enc[32];              // HPKE's encapsulated key
+    opaque16 ciphertext;           // of HandoffContent, with the 16-byte tag
+} PasskeyHandoff;
+
+struct {
+    opaque   prf[32];
+    opaque16 credential_id;        // 1 to 1023 bytes
+} HandoffContent;
+```
+
+The seal is HPKE (RFC 9180) in base mode with KEM 0x0020 (DHKEM(X25519,
+HKDF-SHA256)), KDF 0x0001 (HKDF-SHA256) and AEAD 0x0003
+(ChaCha20-Poly1305), the primitives of the MLS cipher suite, with info
+`ircord-e2ee/3 passkey handoff` and as associated data the version byte
+followed by the app's public key. A parser MUST reject an unknown version,
+a credential ID of 0 or more than 1023 bytes, and trailing bytes, in both
+structures. The app forgets the key pair once the hand-off is done.
+
+The browser's history, other programs and the loopback port see only the
+public key and the sealed bytes. The page is still the server's code
+(section 1).
+
+A hand-off is not authenticated as to its sender: anyone who learns the
+app's public key, from the page address in a process list or the browser's
+history, can seal a hand-off of their own to it. Therefore:
+
+- The app accepts at most one hand-off for each key pair and forgets the
+  key pair after it, or after a few minutes.
+- The app uses the output of a hand-off only to open a wrap that the
+  server stores (12.3). A forged output then opens nothing.
+- The app MUST NOT seal a wrap (12.2) under the output of a hand-off: a
+  forged output would seal the identity key under a secret its sender
+  knows. In this version a passkey is turned on where it is prompted
+  directly, such as in the web client.
+- The page sends the result only to the loopback callback the address
+  names.
+
+### 12.6 What a server can do
+
+- Withhold a wrap or the record: the passkey path fails, and the code and
+  starting fresh remain.
+- Serve an older record: the new device misses verification marks or
+  encrypted conversations added since, until a device of the account that
+  saw the newer one writes it again. Devices that saw a newer one refuse
+  it.
+- Serve a wrap of an older identity: refused (12.3).
+- Read a wrap, the record, or the PRF output, or add a device: no, unless
+  it serves altered pages (section 1).
 
 [RFC 9420]: https://datatracker.ietf.org/doc/html/rfc9420

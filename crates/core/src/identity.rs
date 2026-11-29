@@ -144,6 +144,19 @@ impl DeviceKey {
     pub(crate) fn sign_labeled(&self, label: &[u8], body: &[u8]) -> [u8; 64] {
         sign(&self.key, label, body)
     }
+
+    /// The device key as an X25519 private key (RFC 7748 clamps it), for
+    /// receiving the identity key in a code approval (`docs/wire.md` 3.2.1).
+    pub(crate) fn x25519_secret(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.key.to_scalar_bytes())
+    }
+}
+
+/// An Ed25519 public key as the X25519 public key of the same secret.
+pub(crate) fn x25519_public(ed25519: &[u8; 32]) -> Result<[u8; 32]> {
+    VerifyingKey::from_bytes(ed25519)
+        .map(|k| k.to_montgomery().to_bytes())
+        .map_err(|_| Error::InvalidCertificate("not an Ed25519 public key"))
 }
 
 impl Signer for DeviceKey {
