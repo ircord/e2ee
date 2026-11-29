@@ -453,13 +453,14 @@ fn a_handoff_carries_the_passkey_output_to_the_app() {
 #[test]
 fn a_desktop_app_turns_a_passkey_on_from_a_handoff_with_its_secret() {
     const SECRET: [u8; 32] = [0x77; 32];
-    let mut app = account("alice");
+    let app = account("alice");
     // The app makes a one-time key and gets a hand-off secret from its
-    // server; the page fetches the secret over the person's session and
-    // seals it with the prompt's result.
+    // server for the passkey the person turns on; the page gets the secret
+    // with an assertion of that passkey and seals it with the prompt's
+    // result.
     let key = HandoffKey::generate().unwrap();
     let sealed = seal_handoff_with_secret(&key.public_key(), CREDENTIAL, &PRF, &SECRET).unwrap();
-    let unlock = key.open_with_secret(&sealed, &SECRET).unwrap();
+    let unlock = key.open_with_secret(&sealed, &SECRET, CREDENTIAL).unwrap();
     assert_eq!(unlock.credential_id, CREDENTIAL);
     let wrap = app.seal_passkey_wrap_from_handoff(&unlock).unwrap();
     assert_eq!(
@@ -477,15 +478,12 @@ fn a_desktop_app_turns_a_passkey_on_from_a_handoff_with_its_secret() {
     .unwrap();
     assert_eq!(laptop.identity_key(), app.identity_key());
 
-    // Only a device that holds the identity key seals a wrap, and a failed
-    // seal changes nothing.
-    let mut waiting = Device::create_device(MemoryStorage::new(), "alice").unwrap();
+    // Only a device that holds the identity key seals a wrap.
+    let waiting = Device::create_device(MemoryStorage::new(), "alice").unwrap();
     let key = HandoffKey::generate().unwrap();
     let sealed = seal_handoff_with_secret(&key.public_key(), CREDENTIAL, &PRF, &SECRET).unwrap();
-    let unlock = key.open_with_secret(&sealed, &SECRET).unwrap();
-    let before = waiting.export_state().to_vec();
+    let unlock = key.open_with_secret(&sealed, &SECRET, CREDENTIAL).unwrap();
     assert!(waiting.seal_passkey_wrap_from_handoff(&unlock).is_err());
-    assert_eq!(waiting.export_state(), before);
 }
 
 #[test]
@@ -497,7 +495,7 @@ fn a_forged_handoff_cannot_turn_a_passkey_on() {
     let key = HandoffKey::generate().unwrap();
     let forged = seal_handoff(&key.public_key(), CREDENTIAL, &FORGED).unwrap();
     assert!(matches!(
-        key.open_with_secret(&forged, &SECRET),
+        key.open_with_secret(&forged, &SECRET, CREDENTIAL),
         Err(Error::Passkey(_))
     ));
     let key = HandoffKey::generate().unwrap();
@@ -505,7 +503,16 @@ fn a_forged_handoff_cannot_turn_a_passkey_on() {
     wrong[0] ^= 1;
     let forged = seal_handoff_with_secret(&key.public_key(), CREDENTIAL, &FORGED, &wrong).unwrap();
     assert!(matches!(
-        key.open_with_secret(&forged, &SECRET),
+        key.open_with_secret(&forged, &SECRET, CREDENTIAL),
+        Err(Error::Passkey(_))
+    ));
+    // The right secret, but a prompt of another passkey than the one the
+    // person turns on: refused, so that no wrap lands in the wrong slot.
+    let key = HandoffKey::generate().unwrap();
+    let other =
+        seal_handoff_with_secret(&key.public_key(), b"credential-2", &PRF, &SECRET).unwrap();
+    assert!(matches!(
+        key.open_with_secret(&other, &SECRET, CREDENTIAL),
         Err(Error::Passkey(_))
     ));
 }

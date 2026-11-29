@@ -574,10 +574,10 @@ impl E2eeDevice {
     /// Seals the identity key under the output of a passkey prompt that a
     /// page handed to this app with the hand-off secret it expected
     /// (`E2eeHandoffKey.openWithSecret`), as the wrap of its passkey. Needs
-    /// the identity key.
+    /// the identity key. Changes nothing.
     #[wasm_bindgen(js_name = sealPasskeyWrapFromHandoff)]
     pub fn seal_passkey_wrap_from_handoff(
-        &mut self,
+        &self,
         unlock: &E2eeAuthenticatedUnlock,
     ) -> Result<Vec<u8>, JsValue> {
         self.inner
@@ -1274,7 +1274,8 @@ impl E2eeHandoffKey {
     /// Opens what the page sealed. Frees the key: an app opens one
     /// hand-off per key pair. The passkey's output stays inside the result,
     /// which only `E2eeDevice.createFromHandoff` and `unlockWithHandoff`
-    /// take: a hand-off may open a wrap, never seal one.
+    /// take: this result may open a wrap, never seal one. To turn a passkey
+    /// on, use `openWithSecret`.
     pub fn open(self, sealed: &[u8]) -> Result<E2eePasskeyUnlock, JsValue> {
         self.inner
             .open(sealed)
@@ -1283,7 +1284,8 @@ impl E2eeHandoffKey {
     }
 
     /// Opens a hand-off that must carry `secret`, the hand-off secret the
-    /// server gave this app for it. Frees the key. The result may seal a
+    /// server gave this app for it, and be of `credentialId`, the passkey
+    /// the person chose to turn on. Frees the key. The result may seal a
     /// wrap (`E2eeDevice.sealPasskeyWrapFromHandoff`); the passkey's output
     /// stays inside it.
     #[wasm_bindgen(js_name = openWithSecret)]
@@ -1291,9 +1293,10 @@ impl E2eeHandoffKey {
         self,
         sealed: &[u8],
         secret: &[u8],
+        credential_id: &[u8],
     ) -> Result<E2eeAuthenticatedUnlock, JsValue> {
         self.inner
-            .open_with_secret(sealed, secret)
+            .open_with_secret(sealed, secret, credential_id)
             .map(|inner| E2eeAuthenticatedUnlock { inner })
             .map_err(to_js)
     }

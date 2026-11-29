@@ -122,7 +122,7 @@ const app = E2eeDevice.createFromHandoff(store, "alice", wrapOf(unlock.credentia
 // To turn a passkey on from a desktop app, the page also seals the hand-off
 // secret the server gave the app (sealHandoffWithSecret); only that seals a wrap.
 const turnOn = new E2eeHandoffKey();
-const authenticated = turnOn.openWithSecret(sealedFromThePage, secretFromTheServer);
+const authenticated = turnOn.openWithSecret(sealedFromThePage, secretFromTheServer, chosenCredentialId);
 const wrapToStore = app.sealPasskeyWrapFromHandoff(authenticated);
 ```
 

@@ -359,7 +359,7 @@ pub fn passkey(data: &[u8]) {
         );
         assert_eq!(unlock.credential_id, b"credential");
     }
-    if let Ok(unlock) = key().open_with_secret(data, &HANDOFF_SECRET) {
+    if let Ok(unlock) = key().open_with_secret(data, &HANDOFF_SECRET, b"credential") {
         assert_eq!(
             data, f.authenticated,
             "only the hand-off with the secret opens"

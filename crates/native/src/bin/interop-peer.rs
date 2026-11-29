@@ -15,8 +15,8 @@
 //! `seal_handoff {public_key, credential, prf, secret?}`, `handoff_key` (a
 //! one-time key this peer keeps), `add_from_handoff {account, sealed, wrap,
 //! identity_key}`, which adds a throwaway device from a wrap, and
-//! `wrap_from_handoff {sealed, secret}`, which seals this device's wrap from
-//! a hand-off with a secret.
+//! `wrap_from_handoff {sealed, secret, credential}`, which seals this
+//! device's wrap from a hand-off with a secret.
 //! Replies are `{"ok": ...}` or `{"error": ..., "code": ...}`.
 
 use std::io::{BufRead as _, Write as _};
@@ -165,7 +165,7 @@ fn handle(
                 .take()
                 .ok_or(("no hand-off key yet".to_string(), "request"))?;
             let unlock = key
-                .open_with_secret(&bytes("sealed")?, &bytes("secret")?)
+                .open_with_secret(&bytes("sealed")?, &bytes("secret")?, &bytes("credential")?)
                 .map_err(core)?;
             json!(hex(&d
                 .seal_passkey_wrap_from_handoff(&unlock)

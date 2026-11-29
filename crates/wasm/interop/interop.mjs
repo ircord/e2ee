@@ -197,11 +197,11 @@ checks++;
 const secret = new Uint8Array(32).fill(0x33);
 const turnOnKey = await native("handoff_key");
 const forged = wasm.sealHandoff(unhex(turnOnKey), cred, new Uint8Array(32).fill(1));
-await assert.rejects(native("wrap_from_handoff", { sealed: hex(forged), secret: hex(secret) }), (e) => e.code === "passkey");
+await assert.rejects(native("wrap_from_handoff", { sealed: hex(forged), secret: hex(secret), credential: hex(cred) }), (e) => e.code === "passkey");
 checks++;
 const turnOnKey2 = await native("handoff_key");
 const withSecret = wasm.sealHandoffWithSecret(unhex(turnOnKey2), cred, prf, secret);
-const bobTurnedOn = unhex(await native("wrap_from_handoff", { sealed: hex(withSecret), secret: hex(secret) }));
+const bobTurnedOn = unhex(await native("wrap_from_handoff", { sealed: hex(withSecret), secret: hex(secret), credential: hex(cred) }));
 const bobPhone = wasm.E2eeDevice.createFromPasskey(memoryStore(), "bob", bobTurnedOn, prf, bobKey);
 ok(hex(bobPhone.identityKey) === hex(bobKey), "wasm opened the wrap native sealed from a hand-off");
 
@@ -209,7 +209,7 @@ const turnOn = new wasm.E2eeHandoffKey();
 const sealedWithSecret = unhex(await native("seal_handoff", {
   public_key: hex(turnOn.publicKey), credential: hex(cred), prf: hex(prf), secret: hex(secret),
 }));
-const authenticated = turnOn.openWithSecret(sealedWithSecret, secret);
+const authenticated = turnOn.openWithSecret(sealedWithSecret, secret, cred);
 ok(hex(authenticated.credentialId) === hex(cred) && authenticated.prf === undefined,
   "wasm opened the native hand-off with its secret");
 const aliceTurnedOn = alice.sealPasskeyWrapFromHandoff(authenticated);
@@ -219,7 +219,14 @@ const wrongSecret = new wasm.E2eeHandoffKey();
 const sealedWrong = unhex(await native("seal_handoff", {
   public_key: hex(wrongSecret.publicKey), credential: hex(cred), prf: hex(prf), secret: hex(new Uint8Array(32).fill(0x34)),
 }));
-assert.throws(() => wrongSecret.openWithSecret(sealedWrong, secret), (e) => e.code === "passkey");
+assert.throws(() => wrongSecret.openWithSecret(sealedWrong, secret, cred), (e) => e.code === "passkey");
+checks++;
+const otherPasskey = new wasm.E2eeHandoffKey();
+const sealedOther = wasm.sealHandoffWithSecret(otherPasskey.publicKey, cred, prf, secret);
+assert.throws(
+  () => otherPasskey.openWithSecret(sealedOther, secret, new TextEncoder().encode("credential-2")),
+  (e) => e.code === "passkey",
+);
 checks++;
 
 // 8. A key package is added only as the device its own certificate names,

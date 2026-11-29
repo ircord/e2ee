@@ -1362,7 +1362,7 @@ fn handoff(v: &Value) -> R<usize> {
         );
         let sealed = unhex(str_field(case, "sealed")?)?;
         let opened = fresh()?
-            .open_with_secret(&sealed, &secret)
+            .open_with_secret(&sealed, &secret, &credential_id)
             .map_err(|e| e.to_string())?;
         check(
             opened.credential_id == credential_id && opened.prf().as_slice() == prf,
@@ -1376,7 +1376,7 @@ fn handoff(v: &Value) -> R<usize> {
         let again = crate::seal_handoff_with_secret(&public, &credential_id, &prf, &secret)
             .map_err(|e| e.to_string())?;
         let reopened = fresh()?
-            .open_with_secret(&again, &secret)
+            .open_with_secret(&again, &secret, &credential_id)
             .map_err(|e| e.to_string())?;
         check(
             reopened.credential_id == credential_id && reopened.prf().as_slice() == prf,
@@ -1388,6 +1388,7 @@ fn handoff(v: &Value) -> R<usize> {
         let opened = fresh()?.open_with_secret(
             &unhex(str_field(case, "sealed")?)?,
             &unhex(str_field(case, "secret")?)?,
+            &unhex(str_field(case, "credential_id")?)?,
         );
         check(opened.is_err(), || {
             format!("opened: {}", str_field(case, "why").unwrap_or(""))
@@ -1811,6 +1812,17 @@ fn gen_handoff() -> Value {
         .expect("seal")
     };
     let no_secret = seal_v2(&content(&[]));
+    // Content of the right shape for the other version, sealed under one
+    // version and relabelled as the other: only the associated data tells.
+    let mut v2_shape_as_v1 = crate::passkey::seal_handoff_raw(
+        crate::PASSKEY_VERSION,
+        &key.public_key(),
+        &content(&secret),
+    )
+    .expect("seal");
+    v2_shape_as_v1[0] = crate::AUTHENTICATED_HANDOFF_VERSION;
+    let mut v1_shape_as_v2 = seal_v2(&content(&[]));
+    v1_shape_as_v2[0] = crate::PASSKEY_VERSION;
     let after_secret = seal_v2(&content(&[&secret[..], &[0]].concat()));
     let case = |why: &str, sealed: &[u8]| json!({"why": why, "sealed": hex(sealed)});
     // Offsets: version 0, KEM output 1..33, length 33..35, ciphertext from 35.
@@ -1823,6 +1835,10 @@ fn gen_handoff() -> Value {
         case("unknown version", &version),
         case("version 1 relabelled as 2", &relabelled),
         case("version 2 relabelled as 1", &downgraded),
+        case(
+            "version 1 content sealed as version 2, relabelled as 1",
+            &v1_shape_as_v2,
+        ),
         case("version 2 content without its secret", &no_secret),
         case(
             "version 2 content with bytes after its secret",
@@ -1905,18 +1921,54 @@ fn gen_handoff() -> Value {
     let elsewhere =
         crate::seal_handoff_with_secret(&other.public_key(), b"credential", &prf, &secret)
             .expect("seal");
-    let with = |why: &str, sealed: &[u8], secret: &[u8]| json!({"why": why, "sealed": hex(sealed), "secret": hex(secret)});
+    let expected = b"credential";
+    let with = |why: &str, sealed: &[u8], secret: &[u8], credential_id: &[u8]| {
+        json!({"why": why, "sealed": hex(sealed), "secret": hex(secret),
+               "credential_id": hex(credential_id)})
+    };
     // Offsets as above; the secret is the last 32 bytes of the content.
     let authenticated_invalid = vec![
-        with("another secret", &authenticated, &other_secret),
-        with("a secret of 31 bytes", &authenticated, &secret[..31]),
-        with("a version 1 hand-off, without a secret", &good, &secret),
-        with("version 1 relabelled as 2", &relabelled, &secret),
-        with("version 2 content without its secret", &no_secret, &secret),
-        with("bytes after the secret", &after_secret, &secret),
-        with("ciphertext changed", &bend(40), &secret),
-        with("tag changed", &bend(authenticated.len() - 1), &secret),
-        with("sealed to another key", &elsewhere, &secret),
+        with("another secret", &authenticated, &other_secret, expected),
+        with(
+            "a secret of 31 bytes",
+            &authenticated,
+            &secret[..31],
+            expected,
+        ),
+        with(
+            "another passkey than the one turned on",
+            &authenticated,
+            &secret,
+            b"credentiaL",
+        ),
+        with(
+            "a version 1 hand-off, without a secret",
+            &good,
+            &secret,
+            expected,
+        ),
+        with("version 1 relabelled as 2", &relabelled, &secret, expected),
+        with(
+            "version 2 content sealed as version 1, relabelled as 2",
+            &v2_shape_as_v1,
+            &secret,
+            expected,
+        ),
+        with(
+            "version 2 content without its secret",
+            &no_secret,
+            &secret,
+            expected,
+        ),
+        with("bytes after the secret", &after_secret, &secret, expected),
+        with("ciphertext changed", &bend(40), &secret, expected),
+        with(
+            "tag changed",
+            &bend(authenticated.len() - 1),
+            &secret,
+            expected,
+        ),
+        with("sealed to another key", &elsewhere, &secret, expected),
     ];
     json!({
         "recipient_seed": hex(&seed),

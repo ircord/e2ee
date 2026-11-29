@@ -225,12 +225,9 @@ impl<S: Storage> Device<S> {
     /// the app expected (`HandoffKey::open_with_secret`, `docs/wire.md`
     /// 12.5.1), for the server to store as the wrap of `unlock.credential_id`.
     /// A hand-off without a secret cannot seal a wrap. Needs the identity
-    /// key; on error nothing changes.
-    pub fn seal_passkey_wrap_from_handoff(
-        &mut self,
-        unlock: &AuthenticatedUnlock,
-    ) -> Result<Vec<u8>> {
-        self.transact(|d| d.seal_passkey_wrap(&unlock.credential_id, unlock.prf()))
+    /// key. Changes nothing on this device.
+    pub fn seal_passkey_wrap_from_handoff(&self, unlock: &AuthenticatedUnlock) -> Result<Vec<u8>> {
+        self.seal_passkey_wrap(&unlock.credential_id, unlock.prf())
     }
 
     /// Seals the account record's JSON object with a counter one above the
