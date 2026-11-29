@@ -55,7 +55,7 @@ fn dm_round_trip_with_a_key_update_inside_wasm() {
     let mut alice = Device::create_account(MemoryStorage::new(), "alice").unwrap();
     let mut bob = Device::create_account(MemoryStorage::new(), "bob").unwrap();
     let kps = bob.key_packages(1).unwrap();
-    let started = alice.start_dm("bob", &kps).unwrap();
+    let started = alice.start_dm("bob", &kps, &[bob.device_ref()]).unwrap();
     let g = started.group_id;
     bob.join_dm(&started.welcome).unwrap();
     let tags = alice.encrypt(&g, &Payload::text("hi").unwrap()).unwrap();
@@ -88,7 +88,9 @@ fn group_candidates_settle_alike_inside_wasm() {
         bob.key_packages(1).unwrap().remove(0),
         carol.key_packages(1).unwrap().remove(0),
     ];
-    let created = alice.create_group("wasm", &kps).unwrap();
+    let created = alice
+        .create_group("wasm", &kps, &[bob.device_ref(), carol.device_ref()])
+        .unwrap();
     let g = created.group_id;
     bob.join_group(&created.welcome).unwrap();
     carol.join_group(&created.welcome).unwrap();

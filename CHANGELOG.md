@@ -32,3 +32,9 @@
   written as 32 lowercase hex digits everywhere, so the web and desktop
   clients can open each other's files and use the same group logs. The core
   gains `seal_file` and `open_file`, and test vectors for both.
+- Clients can now refuse a key package that a server relabelled as another
+  device: `start_dm`, `create_group`, `add_devices` and `let_back_in` (and
+  their wasm forms) take the devices the caller means to add, from the
+  device lists it checked, and refuse a key package whose own certificate
+  names any other device; `key_package_device` names that device. Callers
+  pass the new argument.

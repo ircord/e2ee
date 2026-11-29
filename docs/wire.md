@@ -634,10 +634,18 @@ after the list was seen, the other account's devices add it in a DM, and
 an admin's client in a group (7.4.3). A client adds only a device that the
 newest list it checked names and whose key package passes the leaf check
 (4, rule 4) under the pinned identity key: the key directory alone is never
-enough. This is what each client does, not a rule for commits: whether such
-a commit is accepted is unchanged (7.4.3, 7.5). A device never admits
-itself (external commits, section 9): a removed or stolen device still has
-a valid certificate and could otherwise come back with a server's help.
+enough. The device a key package adds is the one its leaf's certificate
+names, by account and device id; the directory's label for the package is
+the server's word. So the client compares that certificate's account and
+device id with the list, and refuses an add whose key packages include one
+of a device it did not mean to add. Otherwise a server could label a
+signed-out device's key package, or one of another account, with a listed
+device's id. The client checks the key packages it picks to start a DM or
+a group (7.2, 7.4.2), or to let a person back in, the same way. This is
+what each client does, not a rule for commits: whether such a commit is
+accepted is unchanged (7.4.3, 7.5). A device never admits itself
+(external commits, section 9): a removed or stolen device still has a
+valid certificate and could otherwise come back with a server's help.
 
 #### 7.4.6 Rejoining
 

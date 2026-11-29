@@ -521,10 +521,19 @@ impl E2eeDevice {
             .done())
     }
 
+    /// Starts a DM with the devices of `keyPackages`, each of which must be
+    /// one of `expected` (`[{ account, deviceId }]`, from the device lists
+    /// you checked), or throws `membership`.
     #[wasm_bindgen(js_name = startDm)]
-    pub fn start_dm(&mut self, peer: &str, key_packages: &Array) -> Result<JsValue, JsValue> {
+    pub fn start_dm(
+        &mut self,
+        peer: &str,
+        key_packages: &Array,
+        expected: &Array,
+    ) -> Result<JsValue, JsValue> {
         let kps = byte_list(key_packages)?;
-        let s = self.inner.start_dm(peer, &kps).map_err(to_js)?;
+        let expected = device_ref_list(expected)?;
+        let s = self.inner.start_dm(peer, &kps, &expected).map_err(to_js)?;
         Ok(Obj::new()
             .set("groupId", s.group_id.to_hex())
             .set("peer", s.peer.as_str())
@@ -637,15 +646,32 @@ impl E2eeDevice {
         )
     }
 
+    /// `{ account, deviceId }` of the device a key package belongs to, as
+    /// its own certificate names it, after the leaf check. Compare it with
+    /// the device list you checked, never trust the directory's label.
+    #[wasm_bindgen(js_name = keyPackageDevice)]
+    pub fn key_package_device(&self, key_package: &[u8]) -> Result<JsValue, JsValue> {
+        Ok(device_ref(
+            &self.inner.key_package_device(key_package).map_err(to_js)?,
+        ))
+    }
+
+    /// Adds the devices of `keyPackages`, each of which must be one of
+    /// `expected` (`[{ account, deviceId }]`, from the device lists you
+    /// checked), or throws `membership` and adds nothing.
     #[wasm_bindgen(js_name = addDevices)]
     pub fn add_devices(
         &mut self,
         group_id: &str,
         key_packages: &Array,
+        expected: &Array,
     ) -> Result<JsValue, JsValue> {
         let g = GroupIdBytes::from_hex(group_id).map_err(to_js)?;
         let kps = byte_list(key_packages)?;
-        Ok(commit(&self.inner.add_devices(&g, &kps).map_err(to_js)?))
+        let expected = device_ref_list(expected)?;
+        Ok(commit(
+            &self.inner.add_devices(&g, &kps, &expected).map_err(to_js)?,
+        ))
     }
 
     /// Removes devices given as `[{ account, deviceId }]`.
@@ -709,12 +735,23 @@ impl E2eeDevice {
             .collect())
     }
 
-    /// Starts a group. Returns `{ groupId, settings, members, welcome }`;
-    /// the Welcome goes to every added account.
+    /// Starts a group with the devices of `keyPackages`, each of which must
+    /// be one of `expected` (`[{ account, deviceId }]`), or throws
+    /// `membership`. Returns `{ groupId, settings, members, welcome }`; the
+    /// Welcome goes to every added account.
     #[wasm_bindgen(js_name = createGroup)]
-    pub fn create_group(&mut self, title: &str, key_packages: &Array) -> Result<JsValue, JsValue> {
+    pub fn create_group(
+        &mut self,
+        title: &str,
+        key_packages: &Array,
+        expected: &Array,
+    ) -> Result<JsValue, JsValue> {
         let kps = byte_list(key_packages)?;
-        let c = self.inner.create_group(title, &kps).map_err(to_js)?;
+        let expected = device_ref_list(expected)?;
+        let c = self
+            .inner
+            .create_group(title, &kps, &expected)
+            .map_err(to_js)?;
         Ok(Obj::new()
             .set("groupId", c.group_id.to_hex())
             .set("settings", settings(&c.settings))
@@ -786,18 +823,25 @@ impl E2eeDevice {
     }
 
     /// Removes an account's devices and adds its new ones in one commit:
-    /// letting a person who started fresh back in. Needs an admin.
+    /// letting a person who started fresh back in. Needs an admin. Each key
+    /// package must be of one of `expected` (`[{ account, deviceId }]`), or
+    /// it throws `membership`.
     #[wasm_bindgen(js_name = letBackIn)]
     pub fn let_back_in(
         &mut self,
         group_id: &str,
         account: &str,
         key_packages: &Array,
+        expected: &Array,
     ) -> Result<JsValue, JsValue> {
         let g = self::group_id(group_id)?;
         let kps = byte_list(key_packages)?;
+        let expected = device_ref_list(expected)?;
         Ok(commit(
-            &self.inner.let_back_in(&g, account, &kps).map_err(to_js)?,
+            &self
+                .inner
+                .let_back_in(&g, account, &kps, &expected)
+                .map_err(to_js)?,
         ))
     }
 

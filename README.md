@@ -80,13 +80,16 @@ const store = { load: () => state, save: (s) => { state = s; pending = saveToInd
 const device = state ? E2eeDevice.open(store) : E2eeDevice.createAccount(store, "alice");
 
 const keyPackages = device.keyPackages(10);        // publish to the key directory
-const { groupId, welcome } = device.startDm("bob", bobKeyPackages);
+// Every call that adds key packages also takes the devices you mean to add,
+// from the device lists you checked; the directory's label is the server's
+// word, and a package of any other device throws.
+const { groupId, welcome } = device.startDm("bob", bobKeyPackages, bobDevices);
 const { tags } = device.encryptText(groupId, "hello");
 await pending;                                     // durable before the lines go out
 const received = device.receive(tagValue, accountTag);
 
 // Groups: the creator's Welcome goes to every invited account.
-const group = device.createGroup("Weekend plans", keyPackagesOfEveryone);
+const group = device.createGroup("Weekend plans", keyPackagesOfEveryone, everyonesDevices);
 // Each device settles an epoch from the candidate commits its backend
 // collected, in the order the IRC server stamped them.
 const { accepted, rejected } = device.applyCandidates(groupId, candidates);
