@@ -26,8 +26,9 @@
 //! // Bob's client publishes key packages to the key directory.
 //! let bob_kps = bob.key_packages(1)?;
 //!
-//! // Alice starts the conversation; the Welcome goes through the group log.
-//! let started = alice.start_dm("bob", &bob_kps)?;
+//! // Alice starts the conversation with the devices Bob's checked device
+//! // list names; the Welcome goes through the group log.
+//! let started = alice.start_dm("bob", &bob_kps, &[bob.device_ref()])?;
 //! bob.join_dm(&started.welcome)?;
 //!
 //! // Each tag value is sent as one PRIVMSG's +ircord/e2ee tag.

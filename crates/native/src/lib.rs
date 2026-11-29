@@ -91,7 +91,7 @@ mod tests {
         let mut alice = Device::create_account(MemoryStorage::new(), "alice").unwrap();
         let mut bob = Device::create_account(FileStorage::new(&path), "bob").unwrap();
         let started = alice
-            .start_dm("bob", &bob.key_packages(1).unwrap())
+            .start_dm("bob", &bob.key_packages(1).unwrap(), &[bob.device_ref()])
             .unwrap();
         bob.join_dm(&started.welcome).unwrap();
         drop(bob);

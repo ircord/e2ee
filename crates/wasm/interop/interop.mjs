@@ -54,10 +54,11 @@ function ok(cond, what) {
 const aliceStore = memoryStore();
 let alice = wasm.E2eeDevice.createAccount(aliceStore, "alice");
 await native("create", { account: "bob" });
+const bobDevice = await native("device");
 
 // 1. Wasm starts a DM with the native device.
 const bobKps = await native("key_packages", { n: 2 });
-const started = alice.startDm("bob", bobKps.slice(0, 1).map(unhex));
+const started = alice.startDm("bob", bobKps.slice(0, 1).map(unhex), [bobDevice]);
 const joined = await native("join", { welcome: hex(started.welcome) });
 ok(joined.group === started.groupId && joined.peer === "alice", "native joined the wasm-made group");
 const g = started.groupId;
@@ -119,7 +120,9 @@ await wasmToNative("still here");
 
 // 6. The native device starts a DM with the wasm device.
 const aliceKps = alice.keyPackages(1);
-const started2 = await native("start_dm", { peer: "alice", kps: [hex(aliceKps[0])] });
+const started2 = await native("start_dm", {
+  peer: "alice", kps: [hex(aliceKps[0])], expected: [{ account: "alice", deviceId: alice.deviceId }],
+});
 const joined2 = alice.joinDm(unhex(started2.welcome));
 ok(joined2.groupId === started2.group && joined2.peer === "bob", "wasm joined the native-made group");
 const t = await native("encrypt", { group: started2.group, text: "second conversation" });
@@ -160,6 +163,28 @@ assert.throws(
   (e) => e.code === "passkey",
 );
 checks++;
+
+// 8. A key package is added only as the device its own certificate names.
+// The server labels the package of a signed-out device of Alice's with the
+// id of the device her list names; the wasm build refuses it.
+function aliceDevice() {
+  const d = wasm.E2eeDevice.createDevice(memoryStore(), "alice");
+  d.installCertificate(alice.certifyDevice(d.certificateRequest()));
+  return d;
+}
+const listedDevice = aliceDevice();
+const signedOut = aliceDevice();
+const listed = [{ account: "alice", deviceId: listedDevice.deviceId }];
+const relabelled = signedOut.keyPackages(1);
+const named = alice.keyPackageDevice(relabelled[0]);
+ok(named.account === "alice" && named.deviceId === signedOut.deviceId, "wasm names a key package's own device");
+assert.throws(() => alice.addDevices(g, relabelled, listed), (e) => e.code === "membership");
+checks++;
+const real = listedDevice.keyPackages(1);
+ok(alice.keyPackageDevice(real[0]).deviceId === listedDevice.deviceId, "wasm names the listed device");
+const letIn = alice.addDevices(g, real, listed);
+ok(letIn.welcome instanceof Uint8Array, "wasm adds the listed device");
+alice.discardCommit(g);
 
 child.stdin.end();
 console.log(`interop: ${checks} checks passed between wasm and native`);

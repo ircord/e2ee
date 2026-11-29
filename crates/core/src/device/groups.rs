@@ -113,9 +113,18 @@ fn admins_present(
 impl<S: Storage> Device<S> {
     /// Starts a group titled `title`. `key_packages` holds one key package
     /// for each device to add: the people picked, and this account's other
-    /// devices. Each must declare support for groups. The device merges the
-    /// commit at once and becomes the group's creator.
-    pub fn create_group(&mut self, title: &str, key_packages: &[Vec<u8>]) -> Result<GroupCreated> {
+    /// devices. Each must declare support for groups, and be of a device in
+    /// `expected`, as its own certificate names it: the devices the caller
+    /// means to add, from the device lists it checked (`docs/wire.md`
+    /// 7.4.5). A device in `expected` without a package is not an error.
+    /// The device merges the commit at once and becomes the group's
+    /// creator.
+    pub fn create_group(
+        &mut self,
+        title: &str,
+        key_packages: &[Vec<u8>],
+        expected: &[DeviceRef],
+    ) -> Result<GroupCreated> {
         let own = self.own_certificate()?.clone();
         let settings = GroupSettings::new(
             title,
@@ -126,7 +135,8 @@ impl<S: Storage> Device<S> {
         )?;
         self.transact(|d| {
             let mut new_pins = BTreeMap::new();
-            let (kps, mut refs) = d.check_key_packages(None, key_packages, &mut new_pins)?;
+            let (kps, mut refs) =
+                d.check_key_packages(None, key_packages, Some(expected), &mut new_pins)?;
             if !refs.iter().any(|r| r.account != d.state.account) {
                 return Err(Error::Membership("a group needs another account".into()));
             }
@@ -553,6 +563,7 @@ impl<S: Storage> Device<S> {
             let (kps, refs) = d.check_key_packages(
                 None,
                 core::slice::from_ref(&request.key_package),
+                None,
                 &mut new_pins,
             )?;
             let key: [u8; 32] = kps[0]
@@ -613,14 +624,17 @@ impl<S: Storage> Device<S> {
     /// Lets a person who started fresh back in, or replaces all of an
     /// account's devices: one commit that removes every device of
     /// `account` and adds the key packages, which must all be of that
-    /// account, and not this device's own. Needs an admin. An admin who
-    /// had pinned the old identity acknowledges the change first
-    /// (`accept_identity_change`).
+    /// account, and not this device's own. Each must be of a device in
+    /// `expected`, as its own certificate names it: the devices of the
+    /// account's newest checked device list (`docs/wire.md` 7.4.5). Needs an
+    /// admin. An admin who had pinned the old identity acknowledges the
+    /// change first (`accept_identity_change`).
     pub fn let_back_in(
         &mut self,
         group_id: &GroupIdBytes,
         account: &str,
         key_packages: &[Vec<u8>],
+        expected: &[DeviceRef],
     ) -> Result<Commit> {
         if account == self.state.account {
             return Err(Error::State(
@@ -632,7 +646,8 @@ impl<S: Storage> Device<S> {
                 return Err(Error::State("only groups let people back in"));
             }
             let mut new_pins = BTreeMap::new();
-            let (kps, refs) = d.check_key_packages(None, key_packages, &mut new_pins)?;
+            let (kps, refs) =
+                d.check_key_packages(None, key_packages, Some(expected), &mut new_pins)?;
             if refs.is_empty() || refs.iter().any(|r| r.account != account) {
                 return Err(Error::Membership(format!(
                     "the key packages must all be of {account}"

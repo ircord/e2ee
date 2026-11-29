@@ -82,7 +82,9 @@ fn fixture() -> &'static Fixture {
         let mut alice = Device::create_account(MemoryStorage::new(), "alice").expect("alice");
         let mut bob = Device::create_account(MemoryStorage::new(), "bob").expect("bob");
         let kps = bob.key_packages(1).expect("key package");
-        let started = alice.start_dm("bob", &kps).expect("start");
+        let started = alice
+            .start_dm("bob", &kps, &[bob.device_ref()])
+            .expect("start");
         bob.join_dm(&started.welcome).expect("join");
         let tag = alice
             .encrypt(&started.group_id, &Payload::text("seed").expect("payload"))
@@ -180,7 +182,9 @@ fn group_fixture() -> &'static GroupFixture {
             bob.key_packages(1).expect("kp").remove(0),
             carol.key_packages(1).expect("kp").remove(0),
         ];
-        let created = alice.create_group("fuzz", &kps).expect("group");
+        let created = alice
+            .create_group("fuzz", &kps, &[bob.device_ref(), carol.device_ref()])
+            .expect("group");
         bob.join_group(&created.welcome).expect("join");
         carol.join_group(&created.welcome).expect("join");
         let g = created.group_id;

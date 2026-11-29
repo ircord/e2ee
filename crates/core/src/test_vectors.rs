@@ -1170,7 +1170,9 @@ fn gen_dm() -> Value {
     let mut bob = Device::create_account(MemoryStorage::new(), "bob").expect("bob");
     let kps = bob.key_packages(1).expect("key package");
     let bob_state = hex(bob.export_state());
-    let started = alice.start_dm("bob", &kps).expect("start");
+    let started = alice
+        .start_dm("bob", &kps, &[bob.device_ref()])
+        .expect("start");
     let g = started.group_id.clone();
     let mut steps = vec![json!({
         "welcome": hex(&started.welcome),

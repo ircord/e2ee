@@ -665,6 +665,14 @@ impl<S: Storage> Device<S> {
         self.state.device_id
     }
 
+    /// This device, as its certificate names it.
+    pub fn device_ref(&self) -> DeviceRef {
+        DeviceRef {
+            account: self.state.account.clone(),
+            device_id: self.state.device_id,
+        }
+    }
+
     pub fn device_key(&self) -> [u8; 32] {
         self.key.public_key()
     }
@@ -948,29 +956,59 @@ impl<S: Storage> Device<S> {
         Ok(cert)
     }
 
+    /// Parses one key package and checks its leaf (`check_leaf`). Returns
+    /// the package and the certificate its leaf carries.
+    fn check_key_package(
+        &self,
+        bytes: &[u8],
+        new_pins: &mut BTreeMap<String, [u8; 32]>,
+    ) -> Result<(KeyPackage, DeviceCertificate)> {
+        let kp = KeyPackageIn::tls_deserialize_exact(bytes)
+            .map_err(|e| malformed("key package", e.to_string()))?
+            .validate(self.provider.crypto(), ProtocolVersion::Mls10)
+            .map_err(mls)?;
+        if kp.ciphersuite() != CIPHERSUITE {
+            return Err(malformed("key package", "unsupported cipher suite"));
+        }
+        let leaf = kp.leaf_node();
+        let cert = self.check_leaf(leaf.credential(), leaf.signature_key().as_slice(), new_pins)?;
+        Ok((kp, cert))
+    }
+
+    /// The device a key package belongs to, as its own certificate names
+    /// it, after the leaf check that adding it runs (`docs/wire.md` 4, rule
+    /// 4): the certificate is valid for the leaf's key, and the account's
+    /// identity key is this account's, the pinned one, or one not yet
+    /// pinned (pinned only when the package is added). The key directory's
+    /// label for a package is the server's word: this names the device to
+    /// compare with the device list the client checked (`docs/wire.md`
+    /// 7.4.5) before it passes the package, and the device, to a call that
+    /// adds it. Changes nothing.
+    pub fn key_package_device(&self, key_package: &[u8]) -> Result<DeviceRef> {
+        let (_, cert) = self.check_key_package(key_package, &mut BTreeMap::new())?;
+        Ok(DeviceRef::from(&cert))
+    }
+
     /// Parses and checks key packages for a direct message with `peer`, or
     /// for a group when `peer` is `None`. A group needs key packages that
-    /// declare support for the group settings extension.
+    /// declare support for the group settings extension. Each package must
+    /// be of a device in `expected`, as its own certificate names it
+    /// (`docs/wire.md` 7.4.5). Only a rejoin request passes `None`: its
+    /// package is bound by the request's signature to a device that is
+    /// already in the group.
     fn check_key_packages(
         &self,
         peer: Option<&str>,
         key_packages: &[Vec<u8>],
+        expected: Option<&[DeviceRef]>,
         new_pins: &mut BTreeMap<String, [u8; 32]>,
     ) -> Result<(Vec<KeyPackage>, Vec<DeviceRef>)> {
         let mut out = Vec::new();
         let mut refs = Vec::new();
         let mut seen = BTreeSet::new();
         for bytes in key_packages {
-            let kp = KeyPackageIn::tls_deserialize_exact(bytes.as_slice())
-                .map_err(|e| malformed("key package", e.to_string()))?
-                .validate(self.provider.crypto(), ProtocolVersion::Mls10)
-                .map_err(mls)?;
-            if kp.ciphersuite() != CIPHERSUITE {
-                return Err(malformed("key package", "unsupported cipher suite"));
-            }
+            let (kp, cert) = self.check_key_package(bytes, new_pins)?;
             let leaf = kp.leaf_node();
-            let cert =
-                self.check_leaf(leaf.credential(), leaf.signature_key().as_slice(), new_pins)?;
             match peer {
                 Some(peer) if cert.account != peer && cert.account != self.state.account => {
                     return Err(Error::Membership(format!(
@@ -997,7 +1035,17 @@ impl<S: Storage> Device<S> {
             if !seen.insert((cert.account.clone(), cert.device_id)) {
                 return Err(Error::Membership("two key packages for one device".into()));
             }
-            refs.push(DeviceRef::from(&cert));
+            let r = DeviceRef::from(&cert);
+            if let Some(expected) = expected
+                && !expected.contains(&r)
+            {
+                return Err(Error::Membership(format!(
+                    "a key package is of {} device {}, which was not asked for",
+                    r.account,
+                    r.device_id.to_hex()
+                )));
+            }
+            refs.push(r);
             out.push(kp);
         }
         Ok((out, refs))
@@ -1040,9 +1088,18 @@ impl<S: Storage> Device<S> {
 
     /// Starts a direct message with `peer`. `key_packages` holds one key
     /// package for each device to add: the peer's devices, and this
-    /// account's other devices. The device merges the commit at once; if the
-    /// group log rejects the new group, call `forget_group`.
-    pub fn start_dm(&mut self, peer: &str, key_packages: &[Vec<u8>]) -> Result<DmStarted> {
+    /// account's other devices. `expected` holds the devices the caller
+    /// means to add, from the device lists it checked; a key package of any
+    /// other device, as its own certificate names it, refuses the call
+    /// (`docs/wire.md` 7.4.5). A device in `expected` without a package is
+    /// not an error. The device merges the commit at once; if the group log
+    /// rejects the new group, call `forget_group`.
+    pub fn start_dm(
+        &mut self,
+        peer: &str,
+        key_packages: &[Vec<u8>],
+        expected: &[DeviceRef],
+    ) -> Result<DmStarted> {
         validate_account(peer)?;
         if peer == self.state.account {
             return Err(Error::Membership(
@@ -1051,7 +1108,8 @@ impl<S: Storage> Device<S> {
         }
         self.transact(|d| {
             let mut new_pins = BTreeMap::new();
-            let (kps, refs) = d.check_key_packages(Some(peer), key_packages, &mut new_pins)?;
+            let (kps, refs) =
+                d.check_key_packages(Some(peer), key_packages, Some(expected), &mut new_pins)?;
             if !refs.iter().any(|r| r.account == peer) {
                 return Err(Error::Membership(format!("no device of {peer} to add")));
             }
@@ -1398,15 +1456,25 @@ impl<S: Storage> Device<S> {
     /// Adds devices to a conversation. In a DM: the peer's new devices or
     /// this account's. In a group also devices of new accounts, which needs
     /// an admin (`docs/wire.md` 7.4.3).
+    ///
+    /// Each key package must be of a device in `expected`, as the package's
+    /// own certificate names it, or nothing is added: a server that labels
+    /// a signed-out device's package, or another account's, with a listed
+    /// device's id gets an error instead of that device in the group
+    /// (`docs/wire.md` 7.4.5). `expected` holds the devices the caller
+    /// means to add, from the device lists it checked; a device in it
+    /// without a package is not an error.
     pub fn add_devices(
         &mut self,
         group_id: &GroupIdBytes,
         key_packages: &[Vec<u8>],
+        expected: &[DeviceRef],
     ) -> Result<Commit> {
         self.transact(|d| {
             let peer = d.meta(group_id)?.peer().map(str::to_owned);
             let mut new_pins = BTreeMap::new();
-            let (kps, refs) = d.check_key_packages(peer.as_deref(), key_packages, &mut new_pins)?;
+            let (kps, refs) =
+                d.check_key_packages(peer.as_deref(), key_packages, Some(expected), &mut new_pins)?;
             if peer.is_some() && !new_pins.is_empty() {
                 return Err(Error::Membership(
                     "a new account cannot join a direct message".into(),

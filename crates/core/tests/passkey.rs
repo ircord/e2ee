@@ -13,6 +13,11 @@ fn account(name: &str) -> Dev {
     Device::create_account(MemoryStorage::new(), name).unwrap()
 }
 
+/// `d` as the one device a caller expects a key package of.
+fn only(d: &Dev) -> Vec<DeviceRef> {
+    vec![d.device_ref()]
+}
+
 fn kp(d: &mut Dev) -> Vec<u8> {
     d.key_packages(1).unwrap().remove(0)
 }
@@ -285,14 +290,16 @@ fn the_account_record_moves_forward_only() {
 fn the_peer_lets_a_passkey_device_into_a_direct_message() {
     let mut alice = account("alice");
     let mut bob = account("bob");
-    let started = alice.start_dm("bob", &[kp(&mut bob)]).unwrap();
+    let started = alice.start_dm("bob", &[kp(&mut bob)], &only(&bob)).unwrap();
     let g = started.group_id;
     bob.join_dm(&started.welcome).unwrap();
 
     // Alice's only device is gone; she adds a laptop with her passkey, and
     // Bob's client lets it in.
     let mut laptop = from_passkey(&alice);
-    let commit = bob.add_devices(&g, &[kp(&mut laptop)]).unwrap();
+    let commit = bob
+        .add_devices(&g, &[kp(&mut laptop)], &only(&laptop))
+        .unwrap();
     bob.confirm_commit(&g).unwrap();
     laptop.join_dm(commit.welcome.as_ref().unwrap()).unwrap();
     let tags = bob
@@ -313,13 +320,15 @@ fn an_admin_lets_a_passkey_device_into_a_group() {
     let mut alice = account("alice");
     let mut bob = account("bob");
     let created = bob
-        .create_group("Weekend plans", &[kp(&mut alice)])
+        .create_group("Weekend plans", &[kp(&mut alice)], &only(&alice))
         .unwrap();
     let g = created.group_id;
     alice.join_group(&created.welcome).unwrap();
 
     let mut laptop = from_passkey(&alice);
-    let commit = bob.add_devices(&g, &[kp(&mut laptop)]).unwrap();
+    let commit = bob
+        .add_devices(&g, &[kp(&mut laptop)], &only(&laptop))
+        .unwrap();
     let resolution = bob
         .apply_candidates(&g, std::slice::from_ref(&commit.commit))
         .unwrap();

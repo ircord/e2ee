@@ -3,9 +3,10 @@
 //! build to show that the two builds talk to each other. Bytes are hex.
 //!
 //! Requests: `{"op": "create", "account": ...}`, `key_packages {n}`,
-//! `start_dm {peer, kps}`, `join {welcome}`, `encrypt {group, text}`,
+//! `start_dm {peer, kps, expected: [{account, deviceId}]}`, `join {welcome}`, `encrypt {group, text}`,
 //! `receive {tag, account}`, `self_update {group}`, `confirm {group}`,
-//! `process_commit {commit}`, `security_code {peer}`, `identity_key`;
+//! `process_commit {commit}`, `security_code {peer}`, `identity_key`,
+//! `device` (`{account, deviceId}` of this device);
 //! for passkeys `passkey_wrap {credential, prf}`, `account_record {json}`,
 //! `seal_handoff {public_key, credential, prf}`, `handoff_key` (a one-time
 //! key this peer keeps) and `add_from_handoff {account, sealed, wrap,
@@ -15,7 +16,8 @@
 use std::io::{BufRead as _, Write as _};
 
 use ircord_e2ee_native::{
-    Body, Device, Error, GroupIdBytes, HandoffKey, MemoryStorage, Payload, Received, seal_handoff,
+    Body, Device, DeviceId, DeviceRef, Error, GroupIdBytes, HandoffKey, MemoryStorage, Payload,
+    Received, seal_handoff,
 };
 use serde_json::{Value, json};
 
@@ -123,6 +125,7 @@ fn handle(
     };
     Ok(match op {
         "identity_key" => json!(hex(&d.identity_key().unwrap_or_default())),
+        "device" => json!({"account": d.account(), "deviceId": d.device_id().to_hex()}),
         "key_packages" => {
             let n = req.get("n").and_then(Value::as_u64).unwrap_or(1) as usize;
             let kps = d.key_packages(n).map_err(core)?;
@@ -136,8 +139,21 @@ fn handle(
                 .iter()
                 .map(|k| unhex(k.as_str().unwrap_or("")).map_err(bad))
                 .collect::<Result<Vec<_>, _>>()?;
+            let expected = req
+                .get("expected")
+                .and_then(Value::as_array)
+                .ok_or(bad("missing expected".into()))?
+                .iter()
+                .map(|r| {
+                    Ok(DeviceRef {
+                        account: field(r, "account").map_err(bad)?.to_owned(),
+                        device_id: DeviceId::from_hex(field(r, "deviceId").map_err(bad)?)
+                            .map_err(core)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let s = d
-                .start_dm(field(req, "peer").map_err(bad)?, &kps)
+                .start_dm(field(req, "peer").map_err(bad)?, &kps, &expected)
                 .map_err(core)?;
             json!({"group": hex(&s.group_id.0), "welcome": hex(&s.welcome)})
         }

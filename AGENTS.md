@@ -32,7 +32,11 @@ this file adds only what is particular to this repository.
   saved state (`Device::transact`). New operations go through it.
 - Each peer-supplied leaf passes `Device::check_leaf` (in a group commit
   or Welcome, `check_group_leaf`); a new path that accepts a leaf, a key
-  package or a commit must call it.
+  package or a commit must call it. A key package's device is the one its
+  certificate names, never the directory's label: every call that adds
+  key packages takes the devices the caller expects and passes them to
+  `check_key_packages`, which refuses any other (only `readmit`, whose
+  package the rejoin request binds, passes none).
 - Name a message's sender from the credential OpenMLS verified it against
   (`ProcessedMessage::credential`), never from the leaf index in the current
   tree: indexes are reused after removals, and past epochs still decrypt.

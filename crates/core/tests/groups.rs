@@ -9,6 +9,16 @@ fn account(name: &str) -> Dev {
     Device::create_account(MemoryStorage::new(), name).unwrap()
 }
 
+/// The devices a caller expects key packages of.
+fn devices(ds: &[&Dev]) -> Vec<DeviceRef> {
+    ds.iter().map(|d| d.device_ref()).collect()
+}
+
+/// `d` as the one device a caller expects a key package of.
+fn only(d: &Dev) -> Vec<DeviceRef> {
+    devices(&[d])
+}
+
 /// A further device of `first`'s account, certified by `first`.
 fn another_device(first: &Dev) -> Dev {
     let mut d = Device::create_device(MemoryStorage::new(), first.account()).unwrap();
@@ -100,7 +110,11 @@ fn three() -> Three {
     let mut b1 = account("bob");
     let mut c1 = account("carol");
     let created = a1
-        .create_group("Weekend plans", &[kp(&mut a2), kp(&mut b1), kp(&mut c1)])
+        .create_group(
+            "Weekend plans",
+            &[kp(&mut a2), kp(&mut b1), kp(&mut c1)],
+            &devices(&[&a2, &b1, &c1]),
+        )
         .unwrap();
     assert_eq!(created.members.len(), 4);
     for d in [&mut a2, &mut b1, &mut c1] {
@@ -135,7 +149,7 @@ fn competing_commits_settle_alike_in_either_order() {
         let epoch = b1.epoch(&g).unwrap();
         // Bob adds his second device; Carol updates her key. Both name the
         // same epoch.
-        let bob = b1.add_devices(&g, &[kp(&mut b2)]).unwrap();
+        let bob = b1.add_devices(&g, &[kp(&mut b2)], &only(&b2)).unwrap();
         let carol = c1.self_update(&g).unwrap();
         assert_eq!((bob.epoch, carol.epoch), (epoch, epoch));
         let commits = [bob.commit.clone(), carol.commit.clone()];
@@ -160,7 +174,7 @@ fn competing_commits_settle_alike_in_either_order() {
             assert_same_state(&[&a1, &a2, &b1, &b2, &c1], &g);
             say(&mut b2, &mut [&mut a1, &mut a2, &mut c1], &g, "bob's phone");
         } else {
-            let again = b1.add_devices(&g, &[kp(&mut b2)]).unwrap();
+            let again = b1.add_devices(&g, &[kp(&mut b2)], &only(&b2)).unwrap();
             assert_eq!(again.epoch, epoch + 1);
             settle(
                 &mut [&mut a1, &mut a2, &mut b1, &mut c1],
@@ -259,6 +273,7 @@ fn a_group_of_four_accounts_and_seven_devices() {
                 kp(&mut c1),
                 kp(&mut c2),
             ],
+            &devices(&[&a2, &b1, &b2, &c1, &c2]),
         )
         .unwrap();
     for d in [&mut a2, &mut b1, &mut b2, &mut c1, &mut c2] {
@@ -273,7 +288,7 @@ fn a_group_of_four_accounts_and_seven_devices() {
     );
 
     // Alice adds Dave.
-    let add = a1.add_devices(&g, &[kp(&mut d1)]).unwrap();
+    let add = a1.add_devices(&g, &[kp(&mut d1)], &only(&d1)).unwrap();
     settle(
         &mut [&mut a1, &mut a2, &mut b1, &mut b2, &mut c1, &mut c2],
         &g,
@@ -383,7 +398,7 @@ fn the_admin_rule() {
     // A member who is no admin cannot add or remove other accounts, or
     // change the settings ...
     assert!(matches!(
-        b1.add_devices(&g, &[kp(&mut d1)]),
+        b1.add_devices(&g, &[kp(&mut d1)], &only(&d1)),
         Err(Error::NotAdmin(_))
     ));
     assert!(matches!(
@@ -396,7 +411,7 @@ fn the_admin_rule() {
     ));
     assert_eq!(b1.epoch(&g).unwrap(), a1.epoch(&g).unwrap());
     // ... but manages the devices of its own account.
-    let add = c1.add_devices(&g, &[kp(&mut c2)]).unwrap();
+    let add = c1.add_devices(&g, &[kp(&mut c2)], &only(&c2)).unwrap();
     settle(&mut [&mut a1, &mut a2, &mut b1, &mut c1], &g, &[add.commit]);
     c2.join_group(add.welcome.as_ref().unwrap()).unwrap();
     let carol_phone = DeviceRef {
@@ -459,7 +474,11 @@ fn a_group_without_admins_falls_back_to_its_first_member() {
     let mut b1 = account("bob");
     let mut c1 = account("carol");
     let created = a1
-        .create_group("Fallback", &[kp(&mut b1), kp(&mut c1)])
+        .create_group(
+            "Fallback",
+            &[kp(&mut b1), kp(&mut c1)],
+            &devices(&[&b1, &c1]),
+        )
         .unwrap();
     let g = created.group_id;
     for d in [&mut b1, &mut c1] {
@@ -511,11 +530,13 @@ fn an_identity_change_in_a_group_is_applied_and_reported() {
     let fresh_key = fresh.identity_key().unwrap();
     // Alice, the admin, acknowledges the change, then lets Bob back in.
     assert!(matches!(
-        a1.let_back_in(&g, "bob", &[kp(&mut fresh)]),
+        a1.let_back_in(&g, "bob", &[kp(&mut fresh)], &only(&fresh)),
         Err(Error::IdentityChanged { .. })
     ));
     a1.accept_identity_change("bob", fresh_key).unwrap();
-    let back = a1.let_back_in(&g, "bob", &[kp(&mut fresh)]).unwrap();
+    let back = a1
+        .let_back_in(&g, "bob", &[kp(&mut fresh)], &only(&fresh))
+        .unwrap();
     // Every member applies it, whatever it had pinned; Carol and Alice's
     // second device report the change.
     for d in [&mut a2, &mut c1, &mut b1] {
@@ -628,11 +649,11 @@ fn a_key_package_from_before_groups_needs_an_update() {
     let mut b1 = account("bob");
     let old = b1.legacy_key_package_for_tests().unwrap();
     assert!(matches!(
-        a1.create_group("Old", core::slice::from_ref(&old)),
+        a1.create_group("Old", core::slice::from_ref(&old), &only(&b1)),
         Err(Error::NeedsUpdate { .. })
     ));
     // It still starts a DM.
-    let dm = a1.start_dm("bob", &[old]).unwrap();
+    let dm = a1.start_dm("bob", &[old], &only(&b1)).unwrap();
     b1.join_dm(&dm.welcome).unwrap();
 }
 
@@ -641,10 +662,10 @@ fn dm_and_group_welcomes_do_not_mix() {
     let mut a1 = account("alice");
     let mut b1 = account("bob");
     let mut c1 = account("carol");
-    let dm = a1.start_dm("bob", &[kp(&mut b1)]).unwrap();
+    let dm = a1.start_dm("bob", &[kp(&mut b1)], &only(&b1)).unwrap();
     assert!(b1.join_group(&dm.welcome).is_err());
     b1.join_dm(&dm.welcome).unwrap();
-    let group = a1.create_group("G", &[kp(&mut c1)]).unwrap();
+    let group = a1.create_group("G", &[kp(&mut c1)], &only(&c1)).unwrap();
     assert!(c1.join_dm(&group.welcome).is_err());
     c1.join_group(&group.welcome).unwrap();
     assert_eq!(a1.groups().len(), 1, "groups() lists DMs only");
@@ -720,6 +741,105 @@ fn a_phase_1_state_opens_and_keeps_its_dm() {
     assert!(!again.is_group(&again.groups()[0].0).unwrap());
 }
 
+/// An admin's client adds the device bob's device list names. A server
+/// that labels another account's key package, or bob's signed-out
+/// device's, as that device gets neither into the group, and the other
+/// account is not pinned.
+#[test]
+fn a_key_package_relabelled_as_a_listed_device_is_refused() {
+    let Three {
+        mut a1,
+        mut a2,
+        mut b1,
+        mut c1,
+        g,
+    } = three();
+    let mut b2 = another_device(&b1);
+    let mut signed_out = another_device(&b1);
+    let mut mallory = account("mallory");
+    let listed = only(&b2);
+    let epoch = a1.epoch(&g).unwrap();
+
+    let other_account = kp(&mut mallory);
+    assert_eq!(
+        a1.key_package_device(&other_account).unwrap().account,
+        "mallory"
+    );
+    assert!(matches!(
+        a1.add_devices(&g, &[other_account], &listed),
+        Err(Error::Membership(_))
+    ));
+    assert!(a1.trust().get("mallory").is_none());
+    let other_device = kp(&mut signed_out);
+    assert_eq!(
+        a1.key_package_device(&other_device).unwrap(),
+        only(&signed_out).remove(0)
+    );
+    assert!(matches!(
+        a1.add_devices(&g, &[other_device], &listed),
+        Err(Error::Membership(_))
+    ));
+    assert_eq!(a1.epoch(&g).unwrap(), epoch);
+
+    let add = a1.add_devices(&g, &[kp(&mut b2)], &listed).unwrap();
+    settle(&mut [&mut a1, &mut a2, &mut b1, &mut c1], &g, &[add.commit]);
+    b2.join_group(add.welcome.as_ref().unwrap()).unwrap();
+    assert_same_state(&[&a1, &a2, &b1, &b2, &c1], &g);
+}
+
+/// Creating a group takes the devices the caller means to add: another
+/// account's key package, labelled as bob's device, creates nothing and
+/// pins nobody.
+#[test]
+fn a_group_is_not_created_with_a_relabelled_key_package() {
+    let mut a1 = account("alice");
+    let mut b1 = account("bob");
+    let mut mallory = account("mallory");
+    assert!(matches!(
+        a1.create_group("Plans", &[kp(&mut mallory)], &only(&b1)),
+        Err(Error::Membership(_))
+    ));
+    assert!(a1.conversations().unwrap().is_empty());
+    assert!(a1.trust().get("mallory").is_none());
+    let created = a1
+        .create_group("Plans", &[kp(&mut b1)], &only(&b1))
+        .unwrap();
+    b1.join_group(&created.welcome).unwrap();
+}
+
+/// Letting a person back in takes the devices of their new device list: a
+/// signed-out device of the new identity, labelled as a listed one, stays
+/// out.
+#[test]
+fn a_relabelled_key_package_is_not_let_back_in() {
+    let Three {
+        mut a1,
+        mut a2,
+        mut b1,
+        mut c1,
+        g,
+    } = three();
+    let mut fresh = account("bob");
+    let mut signed_out = another_device(&fresh);
+    a1.accept_identity_change("bob", fresh.identity_key().unwrap())
+        .unwrap();
+    let epoch = a1.epoch(&g).unwrap();
+    assert!(matches!(
+        a1.let_back_in(&g, "bob", &[kp(&mut signed_out)], &only(&fresh)),
+        Err(Error::Membership(_))
+    ));
+    assert_eq!(a1.epoch(&g).unwrap(), epoch);
+    let back = a1
+        .let_back_in(&g, "bob", &[kp(&mut fresh)], &only(&fresh))
+        .unwrap();
+    settle(
+        &mut [&mut a1, &mut a2, &mut b1, &mut c1],
+        &g,
+        &[back.commit],
+    );
+    fresh.join_group(back.welcome.as_ref().unwrap()).unwrap();
+}
+
 #[test]
 fn a_key_package_that_expires_never_enters_a_group() {
     let Three {
@@ -734,13 +854,13 @@ fn a_key_package_that_expires_never_enters_a_group() {
     let mut d1 = account("dave");
     let expiring = d1.expiring_key_package_for_tests().unwrap();
     assert!(matches!(
-        a1.add_devices(&g, core::slice::from_ref(&expiring)),
+        a1.add_devices(&g, core::slice::from_ref(&expiring), &only(&d1)),
         Err(Error::Membership(_))
     ));
     // A core that adds it anyway is refused by every member alike.
     let mut rogue = Device::open(MemoryStorage::with_state(a1.export_state().to_vec())).unwrap();
     rogue.skip_own_checks_for_tests();
-    let bad = rogue.add_devices(&g, &[expiring]).unwrap();
+    let bad = rogue.add_devices(&g, &[expiring], &only(&d1)).unwrap();
     for d in [&mut a2, &mut b1, &mut c1] {
         let r = d
             .apply_candidates(&g, core::slice::from_ref(&bad.commit))
