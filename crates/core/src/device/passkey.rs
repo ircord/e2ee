@@ -4,8 +4,8 @@
 
 use super::*;
 use crate::passkey::{
-    AccountRecord, MAX_RECORD_COUNTER, PasskeyUnlock, PasskeyWrap, open_identity, open_record,
-    seal_identity,
+    AccountRecord, AuthenticatedUnlock, MAX_RECORD_COUNTER, PasskeyUnlock, PasskeyWrap,
+    open_identity, open_record, seal_identity,
 };
 
 fn check_handoff_wrap(wrap: &[u8], unlock: &PasskeyUnlock) -> Result<()> {
@@ -218,6 +218,19 @@ impl<S: Storage> Device<S> {
     pub fn seal_passkey_wrap(&self, credential_id: &[u8], prf: &[u8]) -> Result<Vec<u8>> {
         let identity = self.held_identity()?;
         Ok(PasskeyWrap::seal(identity, &self.state.account, credential_id, prf)?.to_bytes())
+    }
+
+    /// Seals the identity key under the PRF output of a passkey prompt that
+    /// a browser page handed to this desktop app with the hand-off secret
+    /// the app expected (`HandoffKey::open_with_secret`, `docs/wire.md`
+    /// 12.5.1), for the server to store as the wrap of `unlock.credential_id`.
+    /// A hand-off without a secret cannot seal a wrap. Needs the identity
+    /// key; on error nothing changes.
+    pub fn seal_passkey_wrap_from_handoff(
+        &mut self,
+        unlock: &AuthenticatedUnlock,
+    ) -> Result<Vec<u8>> {
+        self.transact(|d| d.seal_passkey_wrap(&unlock.credential_id, unlock.prf()))
     }
 
     /// Seals the account record's JSON object with a counter one above the

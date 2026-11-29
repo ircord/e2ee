@@ -190,6 +190,38 @@ assert.throws(
 );
 checks++;
 
+// 7b. Turning a passkey on from a desktop app. A page in one build seals the
+// prompt's result with the hand-off secret to the other build's one-time
+// key; that build seals its wrap from it, and the first build opens the
+// wrap with the passkey. A hand-off without the secret seals nothing.
+const secret = new Uint8Array(32).fill(0x33);
+const turnOnKey = await native("handoff_key");
+const forged = wasm.sealHandoff(unhex(turnOnKey), cred, new Uint8Array(32).fill(1));
+await assert.rejects(native("wrap_from_handoff", { sealed: hex(forged), secret: hex(secret) }), (e) => e.code === "passkey");
+checks++;
+const turnOnKey2 = await native("handoff_key");
+const withSecret = wasm.sealHandoffWithSecret(unhex(turnOnKey2), cred, prf, secret);
+const bobTurnedOn = unhex(await native("wrap_from_handoff", { sealed: hex(withSecret), secret: hex(secret) }));
+const bobPhone = wasm.E2eeDevice.createFromPasskey(memoryStore(), "bob", bobTurnedOn, prf, bobKey);
+ok(hex(bobPhone.identityKey) === hex(bobKey), "wasm opened the wrap native sealed from a hand-off");
+
+const turnOn = new wasm.E2eeHandoffKey();
+const sealedWithSecret = unhex(await native("seal_handoff", {
+  public_key: hex(turnOn.publicKey), credential: hex(cred), prf: hex(prf), secret: hex(secret),
+}));
+const authenticated = turnOn.openWithSecret(sealedWithSecret, secret);
+ok(hex(authenticated.credentialId) === hex(cred) && authenticated.prf === undefined,
+  "wasm opened the native hand-off with its secret");
+const aliceTurnedOn = alice.sealPasskeyWrapFromHandoff(authenticated);
+const aliceTablet = wasm.E2eeDevice.createFromPasskey(memoryStore(), "alice", aliceTurnedOn, prf, alice.identityKey);
+ok(hex(aliceTablet.identityKey) === hex(alice.identityKey), "a wasm wrap from a hand-off opens");
+const wrongSecret = new wasm.E2eeHandoffKey();
+const sealedWrong = unhex(await native("seal_handoff", {
+  public_key: hex(wrongSecret.publicKey), credential: hex(cred), prf: hex(prf), secret: hex(new Uint8Array(32).fill(0x34)),
+}));
+assert.throws(() => wrongSecret.openWithSecret(sealedWrong, secret), (e) => e.code === "passkey");
+checks++;
+
 // 8. A key package is added only as the device its own certificate names,
 // and only when the account's list names that device. Alice approves two
 // devices and signs one of them out; the server hands its package over

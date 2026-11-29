@@ -261,11 +261,13 @@ struct PasskeyFixture {
     wrap: Vec<u8>,
     record: Vec<u8>,
     handoff: Vec<u8>,
+    authenticated: Vec<u8>,
     device: crate::DeviceKey,
     handover: Vec<u8>,
 }
 
 const HANDOFF_SEED: [u8; 32] = [5; 32];
+const HANDOFF_SECRET: [u8; 32] = [7; 32];
 
 fn passkey_fixture() -> &'static PasskeyFixture {
     static FIXTURE: OnceLock<PasskeyFixture> = OnceLock::new();
@@ -295,6 +297,13 @@ fn passkey_fixture() -> &'static PasskeyFixture {
         let handoff_key = crate::HandoffKey::from_seed(&HANDOFF_SEED).expect("key");
         let handoff =
             crate::seal_handoff(&handoff_key.public_key(), b"credential", &SEED_PRF).expect("seal");
+        let authenticated = crate::seal_handoff_with_secret(
+            &handoff_key.public_key(),
+            b"credential",
+            &SEED_PRF,
+            &HANDOFF_SECRET,
+        )
+        .expect("seal");
         let device = crate::DeviceKey::from_seed(&[6; 32]);
         let handover =
             crate::passkey::seal_identity(&identity, &device.public_key()).expect("seal");
@@ -303,20 +312,22 @@ fn passkey_fixture() -> &'static PasskeyFixture {
             wrap,
             record,
             handoff,
+            authenticated,
             device,
             handover,
         }
     })
 }
 
-/// A passkey wrap, an account record, a passkey hand-off and an identity
-/// handover, as seeds.
-pub fn passkey_seeds() -> [Vec<u8>; 4] {
+/// A passkey wrap, an account record, passkey hand-offs without and with a
+/// secret, and an identity handover, as seeds.
+pub fn passkey_seeds() -> [Vec<u8>; 5] {
     let f = passkey_fixture();
     [
         f.wrap.clone(),
         f.record.clone(),
         f.handoff.clone(),
+        f.authenticated.clone(),
         f.handover.clone(),
     ]
 }
@@ -340,9 +351,19 @@ pub fn passkey(data: &[u8]) {
             assert_eq!(counter, 7);
         }
     }
-    let key = crate::HandoffKey::from_seed(&HANDOFF_SEED).expect("key");
-    if let Ok(unlock) = key.open(data) {
-        assert_eq!(data, f.handoff, "only the sealed hand-off opens");
+    let key = || crate::HandoffKey::from_seed(&HANDOFF_SEED).expect("key");
+    if let Ok(unlock) = key().open(data) {
+        assert!(
+            data == f.handoff || data == f.authenticated,
+            "only the sealed hand-offs open"
+        );
+        assert_eq!(unlock.credential_id, b"credential");
+    }
+    if let Ok(unlock) = key().open_with_secret(data, &HANDOFF_SECRET) {
+        assert_eq!(
+            data, f.authenticated,
+            "only the hand-off with the secret opens"
+        );
         assert_eq!(unlock.credential_id, b"credential");
     }
     if let Ok(identity) = crate::passkey::open_identity(&f.device, &f.identity.public_key(), data) {

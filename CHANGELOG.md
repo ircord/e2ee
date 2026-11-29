@@ -24,6 +24,11 @@
   the first device no longer ends adding devices; devices that hold it
   converge when two of them sign a device list at once. Wire specification
   version 3; device state of versions 1 and 2 opens as it is.
+- A desktop app can turn a passkey on for adding devices: a browser page
+  hands it the passkey's output together with a secret the app got from
+  the server for that hand-off, and only such a hand-off can seal the
+  passkey's copy of the identity key (`open_with_secret`,
+  `seal_passkey_wrap_from_handoff`, `sealHandoffWithSecret`).
 
 ### Fixed
 

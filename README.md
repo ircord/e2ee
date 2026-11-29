@@ -115,10 +115,15 @@ const wrap = device.sealPasskeyWrap(credentialId, prf);   // store on the server
 // On a new device, after one passkey prompt:
 const added = E2eeDevice.createFromPasskey(store, "alice", wrap, prf, directoryIdentityKey);
 // A desktop app hands its one-time key to the browser page and opens the
-// result once. The output only opens a wrap; it never seals one.
+// result once. That output only opens a wrap; it never seals one.
 const key = new E2eeHandoffKey();                    // key.publicKey goes in the page address
 const unlock = key.open(sealedFromThePage);          // the page called sealHandoff()
 const app = E2eeDevice.createFromHandoff(store, "alice", wrapOf(unlock.credentialId), unlock, directoryIdentityKey);
+// To turn a passkey on from a desktop app, the page also seals the hand-off
+// secret the server gave the app (sealHandoffWithSecret); only that seals a wrap.
+const turnOn = new E2eeHandoffKey();
+const authenticated = turnOn.openWithSecret(sealedFromThePage, secretFromTheServer);
+const wrapToStore = app.sealPasskeyWrapFromHandoff(authenticated);
 ```
 
 Errors are thrown as `Error` objects with a `code`, such as

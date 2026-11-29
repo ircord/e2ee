@@ -255,6 +255,9 @@ fn passkey_parsers() {
         for case in h[kind].as_array().unwrap() {
             seeds.push(hex_field(case, "sealed"));
         }
+        for case in h["authenticated"][kind].as_array().unwrap() {
+            seeds.push(hex_field(case, "sealed"));
+        }
         for case in h["identity"][kind].as_array().unwrap() {
             seeds.push(hex_field(case, "sealed"));
         }
